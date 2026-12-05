@@ -20,6 +20,7 @@ import (
 	"github.com/gabrosys/pgotlp/export"
 	"github.com/gabrosys/pgotlp/internal/producer"
 	"github.com/gabrosys/pgotlp/internal/scheduler"
+	"github.com/gabrosys/pgotlp/internal/serverlog"
 	"github.com/gabrosys/pgotlp/internal/snapshot"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
@@ -697,3 +698,35 @@ func lastValue(ctx context.Context, e *engine, name string, job planner.Job) (fl
 
 // Debounce is reloadDelay.
 const Debounce = reloadDelay
+
+// CountLogBuilds makes the constructors of the logs exporter, pipeline, loop and reader count their calls. It
+// returns the counts so far and the function that restores the constructors.
+func CountLogBuilds() (count func() []int, restore func()) {
+	prevExp, prevPipe, prevLoop, prevReader := newLogsExporter, newLogPipeline, newLogLoop, newLogReader
+	var exporters, pipelines, loops, readers atomic.Int32
+	newLogsExporter = func(ctx context.Context, s settings.Settings, read sources.ReadFile) (*export.LogExporter, error) {
+		exporters.Add(1)
+		return prevExp(ctx, s, read)
+	}
+	newLogPipeline = func(res *resource.Resource) *export.EventPipeline {
+		pipelines.Add(1)
+		return prevPipe(res)
+	}
+	newLogLoop = func(
+		q *export.EventQueue, exp *export.LogExporter, rnd *rand.Rand, stats *selfmetrics.Stats, interval time.Duration, maxRecords int,
+	) *export.EventLoop {
+		loops.Add(1)
+		return prevLoop(q, exp, rnd, stats, interval, maxRecords)
+	}
+	newLogReader = func(l settings.Logs, rules *serverlog.Rules, sink func(serverlog.Record) bool, stats serverlog.Stats) *serverlog.Reader {
+		readers.Add(1)
+		return prevReader(l, rules, sink, stats)
+	}
+	count = func() []int {
+		return []int{int(exporters.Load()), int(pipelines.Load()), int(loops.Load()), int(readers.Load())}
+	}
+	restore = func() {
+		newLogsExporter, newLogPipeline, newLogLoop, newLogReader = prevExp, prevPipe, prevLoop, prevReader
+	}
+	return count, restore
+}

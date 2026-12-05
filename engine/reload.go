@@ -419,12 +419,15 @@ func eventSources(s settings.Settings) []string {
 	return s.Events.Sources
 }
 
-// exporterFiles lists the files the exporter and the events exporter read.
+// exporterFiles lists the files the exporter, the events exporter and the logs exporter read.
 func exporterFiles(s settings.Settings) []string {
 	e := s.Exporter
 	files := []string{e.HeadersFile, e.TLS.CAFile, e.TLS.CertFile, e.TLS.KeyFile}
 	if s.Events != nil {
 		files = append(files, s.EventsExporter().HeadersFile)
+	}
+	if s.Logs != nil {
+		files = append(files, s.LogsExporter().HeadersFile)
 	}
 	return uniqueFiles(files)
 }
