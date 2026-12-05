@@ -24,16 +24,16 @@ A file is opened, read and closed in each poll, so no descriptor outlives a poll
 
 | Event | Position |
 |---|---|
-| A file matched at the first poll after start, or after `logs.directory` or `logs.files` changes | Its size at that poll: entries written before are not sent |
+| A file matched at the first poll after start, or after `logs.directory` or `logs.files` changes; a reload that changes neither keeps the positions and reads a new file from 0 | Its size at that poll: entries written before are not sent |
 | A file that appears later | 0 |
 | A file whose size drops below its position | 0, because the server truncated it (`log_truncate_on_rotation`) |
 | A file that leaves the newest `limits.maxFiles`, or is removed | Forgotten, with its unread bytes |
 
 Positions live in memory only. Cost: entries written while no engine runs, and the unread tail of a file removed before the reader reaches it, are lost.
 
-A full queue pauses reading. The entries wait in their file, and `pgotlp_log_lag_bytes` shows how far behind the reader is.
+A full queue pauses reading. A record larger than `limits.maxQueuedBytes`, which no queue state can take, is dropped and counted as `too_large` instead. The entries wait in their file, and `pgotlp_log_lag_bytes` shows how far behind the reader is.
 
-A missing or unreadable directory, and a file that fails to open or read, are logged once until they recover and counted in `pgotlp_log_read_errors_total`; the reader tries again at the next poll. Log lines about the server log name the file and a byte offset, and never quote an entry. At shutdown the engine waits at most 2 s for a reader stuck in a file call, such as a read on a hung network mount, and then returns without it.
+A missing or unreadable directory, and a file that fails to open or read, are logged once until they recover and counted in `pgotlp_log_read_errors_total`; the reader tries again at the next poll. Log lines about the server log name the file and a byte offset, and never quote an entry. At shutdown, and when a reload replaces the reader, the engine waits at most 2 s for a reader stuck in a file call, such as a read on a hung network mount, and then goes on without it. The stuck poll keeps its descriptors and buffer until the call returns, reports nothing after that, and the next reader doesn't poll until it has returned, so at most one poll is stuck at a time.
 
 ## Parsing
 
@@ -69,7 +69,7 @@ logs:
 
 The server log can hold a password in clear text: `ALTER ROLE ... PASSWORD '...'` in `message` under `log_statement`, and in `statement`, `detail`, `context` or `internal_query` when such a statement fails. The log backend's readers would gain passwords they can't read on the server. Redaction and `logs.dropFields` limit that:
 
-- Redaction is always on. In every string value, the string literal that follows the keyword `PASSWORD` (any case, `E''` and dollar-quoted forms included) and the value of `password=` in a connection string become `xxxxx`. A password in any other literal stays.
+- Redaction is always on. In every string value, the string literal that follows the keyword `PASSWORD` (any case, after any comments, with the `E''`, `U&''` and dollar-quoted forms) and the value of `password=` in a connection string, also when the connection string is itself an SQL literal with `''` quotes, become `xxxxx`. A password in any other literal stays.
 - `logs.dropFields` lists entry keys to leave out of the record. `message` can't be dropped.
 
 ## The record
@@ -120,9 +120,9 @@ Every record also carries `db.system.name` = `postgresql`.
 | `limits.maxFiles` | 8 | 1 to 64 | Files tracked |
 | `limits.maxLineBytes` | 64 KiB | 1 KiB to 1 MiB | A longer line is dropped as `too_large` |
 | `limits.maxBytesPerPoll` | 1 MiB | `maxLineBytes` to 16 MiB | Bytes read in one poll, and at least `maxLineBytes` + 1, so a line of `maxLineBytes` and its newline fit |
-| `limits.maxQueuedBytes` | 4 MiB | 64 KiB to 64 MiB | Record bytes waiting for export, counted as for events ([events.md](events.md#bounds)) |
+| `limits.maxQueuedBytes` | 4 MiB | 64 KiB to 64 MiB | Record bytes waiting for export, counted as for events ([events.md](events.md#bounds)); a larger record is dropped as `too_large` |
 
-The server log holds at most `maxQueuedBytes`, one read buffer, one line of `maxLineBytes` and the state of `maxFiles` files.
+The server log holds at most `maxQueuedBytes`, the read buffer of `maxLineBytes` + 1 bytes, the entry, record and redacted copies of the line being converted (a few times `maxLineBytes`), the state of `maxFiles` files, and the buffer and descriptors of at most one stuck poll ([Reading](#reading)).
 
 ## Export
 
@@ -155,7 +155,7 @@ Hot reload ([configuration.md](configuration.md#hot-reload)):
 
 | Metric | Attributes | Meaning |
 |---|---|---|
-| `pgotlp_log_lines_total` | outcome | Lines read: `queued`, `filtered`, `invalid`, `too_large` |
+| `pgotlp_log_lines_total` | outcome | Lines read: `queued`, `filtered`, `invalid`, `too_large` (a line over `maxLineBytes` or a record over `maxQueuedBytes`) |
 | `pgotlp_log_records_dropped_total` | reason | Records an export dropped: `export` |
 | `pgotlp_log_queue_bytes` | | Bytes in the queue |
 | `pgotlp_log_files` | | Files tracked |
