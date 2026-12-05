@@ -231,7 +231,10 @@ func (r *Reader) read(ctx context.Context, logger *slog.Logger) {
 		return
 	}
 	defer r.close(logger, root, dirKey)
-	listed, err := r.list(logger, root)
+	listed, err := r.list(ctx, logger, root)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		r.fail(dirKey, func() { logger.Warn("list the server log directory", "directory", r.dir, "error", err) })
 		return
@@ -250,8 +253,9 @@ func (r *Reader) read(ctx context.Context, logger *slog.Logger) {
 	}
 }
 
-// list returns the maxFiles matching regular files of root with the newest modification times, newest first.
-func (r *Reader) list(logger *slog.Logger, root *os.Root) ([]os.FileInfo, error) {
+// list returns the maxFiles matching regular files of root with the newest modification times, newest first. It
+// stops with an error once ctx ends.
+func (r *Reader) list(ctx context.Context, logger *slog.Logger, root *os.Root) ([]os.FileInfo, error) {
 	d, err := root.Open(".")
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
@@ -263,8 +267,14 @@ func (r *Reader) list(logger *slog.Logger, root *os.Root) ([]os.FileInfo, error)
 	}
 	keep := make([]os.FileInfo, 0, r.limits.MaxFiles+1)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("list: %w", err)
+		}
 		entries, err := d.ReadDir(listChunk)
 		for _, e := range entries {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("list: %w", err)
+			}
 			if matched, merr := path.Match(r.pattern, e.Name()); merr != nil || !matched || !e.Type().IsRegular() {
 				continue
 			}
@@ -318,7 +328,7 @@ func (r *Reader) track(listed []os.FileInfo) []*tracked {
 }
 
 // readFile reads t's whole lines from its position, at most budget bytes, and returns the bytes read and whether
-// the poll stops: the sink has no room or ctx ended.
+// the poll stops: the sink has no room or ctx ended. Once ctx ends it makes no further file call.
 func (r *Reader) readFile(
 	ctx context.Context, logger *slog.Logger, root *os.Root, t *tracked, budget int64, counts *[len(outcomes)]int,
 ) (int64, bool) {
@@ -330,6 +340,9 @@ func (r *Reader) readFile(
 		return 0, false
 	}
 
+	if ctx.Err() != nil {
+		return 0, true
+	}
 	f, err := r.open(root, name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, false // renamed or removed since the listing
@@ -338,6 +351,9 @@ func (r *Reader) readFile(
 		return failed("open a server log file", err)
 	}
 	defer r.close(logger, f, name)
+	if ctx.Err() != nil {
+		return 0, true
+	}
 	info, err := f.Stat()
 	if err != nil {
 		return failed("stat a server log file", err)
@@ -357,7 +373,12 @@ func (r *Reader) readFile(
 	save()
 
 	n := min(size-pos, budget)
-	r.buf.Reset(io.NewSectionReader(f, pos, n))
+	r.buf.Reset(io.NewSectionReader(readerAtFunc(func(p []byte, off int64) (int, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, fmt.Errorf("read: %w", err)
+		}
+		return f.ReadAt(p, off)
+	}), pos, n))
 	for {
 		line, err := r.buf.ReadSlice('\n')
 		switch {
@@ -381,6 +402,8 @@ func (r *Reader) readFile(
 			save()
 			r.recovered(logger, name)
 			return n, false // the rest of a partial line waits for the next poll
+		case ctx.Err() != nil:
+			return n, true
 		default:
 			save()
 			return failed("read a server log file", err)
@@ -404,7 +427,7 @@ func (r *Reader) entry(ctx context.Context, logger *slog.Logger, name string, po
 	rules.Drop(e)
 	rec, err := NewRecord(e, clock.Now())
 	if err != nil {
-		logger.Warn("convert a server log entry", "file", name, "offset", pos, "error", err)
+		r.report(func() { logger.Warn("convert a server log entry", "file", name, "offset", pos, "error", err) })
 		return OutcomeInvalid, true
 	}
 	var o Outcome
@@ -433,26 +456,35 @@ func (r *Reader) report(fn func()) {
 	}
 }
 
-// recovered logs that key reads again when its failure was logged.
+// recovered logs that key reads again when its failure was logged, unless Run returned.
 func (r *Reader) recovered(logger *slog.Logger, key string) {
-	if !r.failing.Clear(key) {
-		return
-	}
-	if key == dirKey {
-		logger.Info("reading the server log directory again", "directory", r.dir)
-		return
-	}
-	logger.Info("reading a server log file again", "file", key)
+	r.report(func() {
+		switch {
+		case !r.failing.Clear(key):
+		case key == dirKey:
+			logger.Info("reading the server log directory again", "directory", r.dir)
+		default:
+			logger.Info("reading a server log file again", "file", key)
+		}
+	})
 }
 
-// close closes c, the file name or the directory for dirKey, and logs a failure.
+// close closes c, the file name or the directory for dirKey, and logs a failure unless Run returned.
 func (r *Reader) close(logger *slog.Logger, c io.Closer, name string) {
 	err := c.Close()
-	switch {
-	case err == nil:
-	case name == dirKey:
-		logger.Warn("close the server log directory", "directory", r.dir, "error", err)
-	default:
-		logger.Warn("close a server log file", "file", name, "error", err)
+	if err == nil {
+		return
 	}
+	r.report(func() {
+		if name == dirKey {
+			logger.Warn("close the server log directory", "directory", r.dir, "error", err)
+			return
+		}
+		logger.Warn("close a server log file", "file", name, "error", err)
+	})
 }
+
+// readerAtFunc is an io.ReaderAt made of a function.
+type readerAtFunc func(p []byte, off int64) (int, error)
+
+func (f readerAtFunc) ReadAt(p []byte, off int64) (int, error) { return f(p, off) }

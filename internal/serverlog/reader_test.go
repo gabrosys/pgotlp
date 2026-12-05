@@ -3,6 +3,7 @@ package serverlog_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -329,6 +330,22 @@ func (f stuckFile) ReadAt(p []byte, off int64) (int, error) {
 	<-f.s.ch
 	f.s.waiting.Add(-1)
 	return f.File.ReadAt(p, off)
+}
+
+// callsFile counts the reads and stats of a file.
+type callsFile struct {
+	serverlog.File
+	n *atomic.Int32
+}
+
+func (f callsFile) ReadAt(p []byte, off int64) (int, error) {
+	f.n.Add(1)
+	return f.File.ReadAt(p, off)
+}
+
+func (f callsFile) Stat() (os.FileInfo, error) {
+	f.n.Add(1)
+	return f.File.Stat()
 }
 
 // openFDs returns the fstat of each descriptor the process holds.
@@ -770,6 +787,33 @@ var _ = Describe("Reader", func() {
 		Eventually(st.waiting.Load).Should(BeZero())
 		Consistently(h.stats.Calls).WithTimeout(300 * time.Millisecond).Should(Equal(calls))
 		Expect(h.sink.Calls()).To(BeZero())
+	})
+
+	It("stuck poll logs nothing and stops its file calls after stop", func() {
+		h := newHarness(func(l *settings.Logs) { l.Limits.MaxLineBytes = 1024 })
+		st := newStuck()
+		var opens, calls atomic.Int32
+		h.r.SetOpen(func(root *os.Root, name string) (serverlog.File, error) {
+			if opens.Add(1) == 1 {
+				return nil, errors.New("first open fails")
+			}
+			f, err := st.open(root, name)
+			if err != nil {
+				return nil, err
+			}
+			return callsFile{File: f, n: &calls}, nil
+		})
+		stop := h.run()
+		Eventually(h.stats.Polls).Should(BeNumerically(">=", 1))
+		h.write("a.json", strings.Repeat("not json\n", 1024)) // 9 KiB of invalid lines: several reads
+		Eventually(h.logs.String).Should(ContainSubstring("open a server log file"))
+		Eventually(st.waiting.Load).Should(BeEquivalentTo(1))
+		stop()
+		logs, n := h.logs.String(), calls.Load()
+		st.release()
+		Eventually(st.waiting.Load).Should(BeZero())
+		Consistently(calls.Load).WithTimeout(300 * time.Millisecond).Should(Equal(n))
+		Expect(h.logs.String()).To(Equal(logs))
 	})
 
 	It("stuck poll delays a restarted reader", func() {
