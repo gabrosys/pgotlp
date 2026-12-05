@@ -4,7 +4,7 @@ The engine reads its settings through `engine.Config` ([architecture.md](archite
 
 ## Settings
 
-`settings.Settings` holds these keys. `settings.Defaults` and `settings.DefaultEvents` give the defaults (`settings/load.go`); `Settings.Validate` checks every rule and reports all violations together (`settings/settings.go`).
+`settings.Settings` holds these keys. `settings.Defaults`, `settings.DefaultEvents` and `settings.DefaultLogs` give the defaults (`settings/load.go`); `Settings.Validate` checks every rule and reports all violations together (`settings/settings.go`).
 
 | Key | Default | Rule |
 |---|---|---|
