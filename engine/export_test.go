@@ -718,7 +718,7 @@ func CountLogBuilds() (count func() []int, restore func()) {
 		loops.Add(1)
 		return prevLoop(q, exp, rnd, stats, interval, maxRecords)
 	}
-	newLogReader = func(l settings.Logs, rules *serverlog.Rules, sink func(serverlog.Record) bool, stats serverlog.Stats) *serverlog.Reader {
+	newLogReader = func(l settings.Logs, rules *serverlog.Rules, sink func(serverlog.Record) serverlog.Outcome, stats serverlog.Stats) *serverlog.Reader {
 		readers.Add(1)
 		return prevReader(l, rules, sink, stats)
 	}

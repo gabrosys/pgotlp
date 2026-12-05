@@ -1061,6 +1061,20 @@ var _ = Describe("The server log", func() {
 		Expect(builds()).To(Equal([]int{1, 1, 1, 2}))
 	})
 
+	It("log record over maxQueuedBytes", func() {
+		dir := GinkgoT().TempDir()
+		file := filepath.Join(dir, "pg-1.json")
+		h, _ := startLogs(dir, nil, 0, func(doc string) string {
+			return doc + "  limits:\n    maxQueuedBytes: 65536\n"
+		}, runOptions{})
+
+		appendEntry(file, "LOG", strings.Repeat("x", 65000))
+		appendEntry(file, "LOG", "after")
+		h.advance(sent(h.srv, "after"))
+		Expect(logBodies(h.srv)).To(Equal([]string{"after"}))
+		h.advance(h.has("pgotlp_log_lines_total", map[string]string{"outcome": "too_large"}, 1))
+	})
+
 	It("logs resource rebuilt", func() {
 		named := func(name string) *resource.Resource {
 			return resource.NewSchemaless(attribute.String("service.name", name))

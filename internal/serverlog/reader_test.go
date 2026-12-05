@@ -102,25 +102,29 @@ func (s *fakeStats) ReadErrors() int {
 
 // fakeSink keeps the bodies of the records it accepts.
 type fakeSink struct {
-	mu     sync.Mutex // guards the fields below
-	bodies []string
-	refuse bool
-	panics bool
-	calls  int
+	mu       sync.Mutex // guards the fields below
+	bodies   []string
+	refuse   bool
+	panics   bool
+	calls    int
+	maxBytes int // when set, a larger record is too large
 }
 
-func (s *fakeSink) accept(rec serverlog.Record) bool {
+func (s *fakeSink) accept(rec serverlog.Record) serverlog.Outcome {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
 	if s.panics {
 		panic("sink failed")
 	}
+	if s.maxBytes > 0 && rec.Size > s.maxBytes {
+		return serverlog.OutcomeTooLarge
+	}
 	if s.refuse {
-		return false
+		return ""
 	}
 	s.bodies = append(s.bodies, rec.Record.Body().AsString())
-	return true
+	return serverlog.OutcomeQueued
 }
 
 func (s *fakeSink) Sent() []string {
@@ -425,6 +429,19 @@ var _ = Describe("Reader", func() {
 		h.poll()
 		h.poll()
 		Expect(h.sink.Sent()).To(Equal([]string{"one", "two", "three"}))
+		Expect(h.stats.Lag()).To(BeZero())
+	})
+
+	It("record too large for the queue", func() {
+		h := newHarness(nil)
+		h.sink.maxBytes = 2000
+		h.poll()
+		h.add("a.json", "one", sized(3000), "two")
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"one", "two"}))
+		Expect(h.stats.Lines()).To(Equal(map[serverlog.Outcome]int{
+			serverlog.OutcomeQueued: 2, serverlog.OutcomeTooLarge: 1,
+		}))
 		Expect(h.stats.Lag()).To(BeZero())
 	})
 

@@ -177,17 +177,22 @@ func (q runQueue) Enqueue(recs []events.Record) bool {
 type logSink struct {
 	pipeline *export.EventPipeline // gives the records the resource and the scope
 	queue    *export.EventQueue
+	maxBytes int // the queue's cap: a larger record never fits
 }
 
-// enqueue emits rec through the pipeline and queues the record it built; false when the queue has no room.
-func (s *logSink) enqueue(ctx context.Context, rec serverlog.Record) bool {
+// enqueue emits rec through the pipeline and queues the record it built. It returns the line's outcome, or ""
+// when the queue has no room now.
+func (s *logSink) enqueue(ctx context.Context, rec serverlog.Record) serverlog.Outcome {
+	if rec.Size > s.maxBytes {
+		return serverlog.OutcomeTooLarge
+	}
 	ctx, buf := export.WithRunBuffer(ctx)
 	s.pipeline.Logger().Emit(ctx, rec.Record)
 	built := buf.Records()
-	if len(built) != 1 {
-		return false
+	if len(built) != 1 || !s.queue.Enqueue([]export.EventRecord{{Record: built[0], Size: rec.Size}}) {
+		return ""
 	}
-	return s.queue.Enqueue([]export.EventRecord{{Record: built[0], Size: rec.Size}})
+	return serverlog.OutcomeQueued
 }
 
 // readerSpec is what a server log reader is built from besides the rules.
@@ -601,7 +606,7 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 		e.stopLogs()
 		return
 	}
-	next := &logSink{}
+	next := &logSink{maxBytes: l.Limits.MaxQueuedBytes}
 	if prev := e.logs.Load(); prev != nil {
 		next.pipeline, next.queue = prev.pipeline, prev.queue
 		next.queue.SetMaxBytes(l.Limits.MaxQueuedBytes)
@@ -621,9 +626,11 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 		old.reader.SetRules(rules)
 		return
 	}
-	sink := func(rec serverlog.Record) bool {
-		cur := e.logs.Load()
-		return cur != nil && cur.enqueue(ctx, rec)
+	sink := func(rec serverlog.Record) serverlog.Outcome {
+		if cur := e.logs.Load(); cur != nil {
+			return cur.enqueue(ctx, rec)
+		}
+		return ""
 	}
 	r := newLogReader(*l, rules, sink, e.stats)
 	if old := e.logReader; old != nil {

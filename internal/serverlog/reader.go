@@ -68,7 +68,7 @@ type Reader struct {
 	pattern  string
 	interval time.Duration
 	limits   settings.LogLimits
-	sink     func(Record) bool
+	sink     func(Record) Outcome
 	stats    Stats
 	rules    atomic.Pointer[Rules]
 	open     func(root *os.Root, name string) (file, error)
@@ -90,8 +90,9 @@ type tracked struct {
 }
 
 // NewReader returns a reader of l's directory and files that passes the records rules select to sink, which
-// returns false when it has no room. Its first poll starts each file at its size.
-func NewReader(l settings.Logs, rules *Rules, sink func(Record) bool, stats Stats) *Reader {
+// returns OutcomeQueued, OutcomeTooLarge for a record it can never take, or "" when it has no room now. Its first
+// poll starts each file at its size.
+func NewReader(l settings.Logs, rules *Rules, sink func(Record) Outcome, stats Stats) *Reader {
 	r := &Reader{
 		dir:      l.Directory,
 		pattern:  l.Files,
@@ -369,10 +370,11 @@ func (r *Reader) entry(ctx context.Context, logger *slog.Logger, name string, po
 		logger.Warn("convert a server log entry", "file", name, "offset", pos, "error", err)
 		return OutcomeInvalid, true
 	}
-	if ctx.Err() != nil || !r.sink(rec) {
+	if ctx.Err() != nil {
 		return "", false
 	}
-	return OutcomeQueued, true
+	o := r.sink(rec)
+	return o, o != ""
 }
 
 // fail counts a read error and logs it with logFn unless key's failure is already logged.
