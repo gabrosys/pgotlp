@@ -307,6 +307,18 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"b1", "b2", "a1", "a2"}))
 	})
 
+	It("equal modification times in name order", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("pg-2.json", "2")
+		h.add("pg-1.json", "1")
+		t := time.Now().Add(-time.Hour).Truncate(time.Second)
+		Expect(os.Chtimes(h.path("pg-1.json"), t, t)).To(Succeed())
+		Expect(os.Chtimes(h.path("pg-2.json"), t, t)).To(Succeed())
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"1", "2"}))
+	})
+
 	It("rename keeps position", func() {
 		h := newHarness(nil)
 		h.poll()

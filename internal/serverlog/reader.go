@@ -221,8 +221,9 @@ func (r *Reader) list(logger *slog.Logger, root *os.Root) ([]os.FileInfo, error)
 		return nil, fmt.Errorf("open: %w", err)
 	}
 	defer r.close(logger, d, dirKey)
+	// Equal modification times fall back to the name, which sorts PostgreSQL's log files by age.
 	newer := func(a, b os.FileInfo) int {
-		return cmp.Or(b.ModTime().Compare(a.ModTime()), cmp.Compare(a.Name(), b.Name()))
+		return cmp.Or(b.ModTime().Compare(a.ModTime()), cmp.Compare(b.Name(), a.Name()))
 	}
 	keep := make([]os.FileInfo, 0, r.limits.MaxFiles+1)
 	for {
