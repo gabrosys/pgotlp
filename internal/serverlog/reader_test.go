@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,11 +36,13 @@ type fakeStats struct {
 	lag        int64
 	lagCalls   int
 	readErrors int
+	calls      int
 }
 
 func (s *fakeStats) LogLines(o serverlog.Outcome, n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	if s.lines == nil {
 		s.lines = map[serverlog.Outcome]int{}
 	}
@@ -49,12 +52,14 @@ func (s *fakeStats) LogLines(o serverlog.Outcome, n int) {
 func (s *fakeStats) LogFiles(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	s.files = n
 }
 
 func (s *fakeStats) LogLagBytes(n int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	s.lag = n
 	s.lagCalls++
 }
@@ -62,6 +67,7 @@ func (s *fakeStats) LogLagBytes(n int64) {
 func (s *fakeStats) LogReadError() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	s.readErrors++
 }
 
@@ -92,6 +98,13 @@ func (s *fakeStats) Polls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lagCalls
+}
+
+// Calls is the number of calls to any method.
+func (s *fakeStats) Calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
 }
 
 func (s *fakeStats) ReadErrors() int {
@@ -210,6 +223,24 @@ func (h *harness) replace(mod func(*settings.Logs)) {
 
 func (h *harness) poll() { h.r.Poll(h.ctx) }
 
+// run starts h's reader and returns the function that stops it and waits until Run returns.
+func (h *harness) run() (stop func()) {
+	ctx, cancel := context.WithCancel(h.ctx)
+	done := make(chan struct{})
+	r := h.r
+	go func() {
+		defer GinkgoRecover()
+		defer close(done)
+		r.Run(ctx)
+	}()
+	stop = sync.OnceFunc(func() {
+		cancel()
+		Eventually(done).WithTimeout(3 * time.Second).Should(BeClosed())
+	})
+	DeferCleanup(stop)
+	return stop
+}
+
 func (h *harness) path(name string) string { return filepath.Join(h.dir, name) }
 
 // write appends raw text to the named file.
@@ -257,17 +288,43 @@ func (f countingFile) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// blockingFile is a file whose reads block until release closes.
-type blockingFile struct {
-	*os.File
-	entered chan<- struct{}
-	release <-chan struct{}
+// stuck makes the files a reader opens hang in each read until release is called.
+type stuck struct {
+	waiting atomic.Int32 // reads hanging now
+	most    atomic.Int32 // the most reads hanging at once
+	ch      chan struct{}
+	release func()
 }
 
-func (f blockingFile) ReadAt([]byte, int64) (int, error) {
-	f.entered <- struct{}{}
-	<-f.release
-	return 0, os.ErrClosed
+func newStuck() *stuck {
+	s := &stuck{ch: make(chan struct{})}
+	s.release = sync.OnceFunc(func() { close(s.ch) })
+	DeferCleanup(s.release)
+	return s
+}
+
+// open is the reader's open hook.
+func (s *stuck) open(root *os.Root, name string) (serverlog.File, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	return stuckFile{File: f, s: s}, nil
+}
+
+// stuckFile is a file whose reads hang until its stuck is released.
+type stuckFile struct {
+	*os.File
+	s *stuck
+}
+
+func (f stuckFile) ReadAt(p []byte, off int64) (int, error) {
+	n := f.s.waiting.Add(1)
+	for m := f.s.most.Load(); n > m && !f.s.most.CompareAndSwap(m, n); m = f.s.most.Load() {
+	}
+	<-f.s.ch
+	f.s.waiting.Add(-1)
+	return f.File.ReadAt(p, off)
 }
 
 // openFDs returns the fstat of each descriptor the process holds.
@@ -636,30 +693,74 @@ var _ = Describe("Reader", func() {
 
 	It("stop while blocked", func() {
 		h := newHarness(nil)
-		entered := make(chan struct{}, 1)
-		release := make(chan struct{})
-		DeferCleanup(func() { close(release) })
-		h.r.SetOpen(func(root *os.Root, name string) (serverlog.File, error) {
-			f, err := root.OpenFile(name, os.O_RDONLY, 0)
-			if err != nil {
-				return nil, err
-			}
-			return blockingFile{File: f, entered: entered, release: release}, nil
-		})
-		ctx, cancel := context.WithCancel(h.ctx)
-		defer cancel()
-		done := make(chan struct{})
-		go func() {
-			defer GinkgoRecover()
-			defer close(done)
-			h.r.Run(ctx)
-		}()
+		st := newStuck()
+		h.r.SetOpen(st.open)
+		stop := h.run()
 		Eventually(h.stats.Polls).Should(BeNumerically(">=", 1))
 		h.add("a.json", "one")
-		Eventually(entered).Should(Receive())
+		Eventually(st.waiting.Load).Should(BeEquivalentTo(1))
 		start := time.Now()
-		cancel()
-		Eventually(done).WithTimeout(3 * time.Second).Should(BeClosed())
+		stop()
 		Expect(time.Since(start)).To(BeNumerically("<=", 2*time.Second+100*time.Millisecond))
+	})
+
+	It("one stuck poll at a time", func() {
+		h := newHarness(nil)
+		st := newStuck()
+		h.r.SetOpen(st.open)
+		stop := h.run()
+		Eventually(h.stats.Polls).Should(BeNumerically(">=", 1))
+		h.add("a.json", "one")
+		Eventually(st.waiting.Load).Should(BeEquivalentTo(1))
+		stop()
+		for range 3 {
+			stop()
+			h.replace(nil)
+			h.r.SetOpen(st.open)
+			stop = h.run()
+			Consistently(st.waiting.Load).WithTimeout(300 * time.Millisecond).Should(BeEquivalentTo(1))
+		}
+		Expect(st.most.Load()).To(BeEquivalentTo(1))
+		st.release()
+		Eventually(h.sink.Sent).Should(Equal([]string{"one"}))
+		Expect(st.most.Load()).To(BeEquivalentTo(1))
+	})
+
+	It("stuck poll reports nothing after stop", func() {
+		h := newHarness(nil)
+		st := newStuck()
+		h.r.SetOpen(st.open)
+		stop := h.run()
+		Eventually(h.stats.Polls).Should(BeNumerically(">=", 1))
+		h.add("a.json", "one")
+		Eventually(st.waiting.Load).Should(BeEquivalentTo(1))
+		stop()
+		calls := h.stats.Calls()
+		st.release()
+		Eventually(st.waiting.Load).Should(BeZero())
+		Consistently(h.stats.Calls).WithTimeout(300 * time.Millisecond).Should(Equal(calls))
+		Expect(h.sink.Calls()).To(BeZero())
+	})
+
+	It("stuck poll delays a restarted reader", func() {
+		h := newHarness(nil)
+		st := newStuck()
+		h.r.SetOpen(st.open)
+		stop := h.run()
+		Eventually(h.stats.Polls).Should(BeNumerically(">=", 1))
+		h.add("a.json", "one")
+		Eventually(st.waiting.Load).Should(BeEquivalentTo(1))
+		stop()
+		prev := h.r
+		h.r = h.newReader(nil)
+		h.r.After(prev.Idle())
+		h.r.SetOpen(st.open)
+		polls := h.stats.Polls()
+		h.run()
+		Consistently(h.stats.Polls).WithTimeout(300 * time.Millisecond).Should(Equal(polls))
+		st.release()
+		Eventually(h.stats.Polls).Should(BeNumerically(">", polls))
+		h.add("a.json", "three")
+		Eventually(h.sink.Sent).Should(Equal([]string{"three"}))
 	})
 })

@@ -1077,6 +1077,21 @@ var _ = Describe("The server log", func() {
 		Expect(builds()).To(Equal([]int{1, 1, 1, 2}))
 	})
 
+	It("logs removed and added again", func() {
+		dir := GinkgoT().TempDir()
+		file := filepath.Join(dir, "pg-1.json")
+		h, builds := startLogs(dir, nil, 0, nil, runOptions{})
+
+		h.cfg.set(func() { h.cfg.doc = fastSettings(h.srv.URL) })
+		h.change()
+		Eventually(func() int { return h.logged(`msg="configuration applied"`) }).Should(Equal(2))
+		h.cfg.set(func() { h.cfg.doc = logsSettings(h.srv.URL, h.srv.URL, dir) })
+		h.change()
+		h.advance(func() bool { return builds()[3] == 2 && h.has("pgotlp_log_files", nil, 0)() })
+		appendEntry(file, "LOG", "a")
+		h.advance(sent(h.srv, "a"))
+	})
+
 	It("log record over maxQueuedBytes", func() {
 		dir := GinkgoT().TempDir()
 		file := filepath.Join(dir, "pg-1.json")

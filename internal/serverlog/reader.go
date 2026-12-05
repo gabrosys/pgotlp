@@ -75,9 +75,11 @@ type Reader struct {
 	buf      *bufio.Reader       // used by one poll at a time
 	failing  latch.Latch[string] // read failures logged and not recovered: dirKey or a file name
 
-	mu      sync.Mutex // guards files, started and the fields of each tracked
-	files   []*tracked // newest first
-	started bool       // a poll ran: a file seen later starts at 0
+	mu      sync.Mutex      // guards files, started, idle, stopped and the fields of each tracked
+	files   []*tracked      // newest first
+	started bool            // a poll ran: a file seen later starts at 0
+	idle    <-chan struct{} // closed once the last poll, of r or of the reader r is after, returns
+	stopped bool            // Run returned: a poll left behind reports nothing
 }
 
 // tracked is a file the reader follows.
@@ -103,6 +105,9 @@ func NewReader(l settings.Logs, rules *Rules, sink func(Record) Outcome, stats S
 		open:     openFile,
 		buf:      bufio.NewReaderSize(nil, l.Limits.MaxLineBytes+1),
 	}
+	idle := make(chan struct{})
+	close(idle)
+	r.idle = idle
 	r.rules.Store(rules)
 	return r
 }
@@ -119,9 +124,9 @@ func openFile(root *os.Root, name string) (file, error) {
 // SetRules makes rules apply from the next line read.
 func (r *Reader) SetRules(rules *Rules) { r.rules.Store(rules) }
 
-// TakeOver gives r the positions prev holds, so the files r's first poll finds among them keep their position.
-// With the same directory and pattern, a file r finds later starts at 0, as in prev. Call it before r.Run and
-// after prev.Run returns.
+// TakeOver gives r the positions prev holds, so the files r's first poll finds among them keep their position,
+// and makes r wait for prev's last poll as After does. With the same directory and pattern, a file r finds later
+// starts at 0, as in prev. Call it before r.Run and after prev.Run returns.
 func (r *Reader) TakeOver(prev *Reader) {
 	prev.mu.Lock()
 	files := make([]*tracked, len(prev.files))
@@ -130,18 +135,48 @@ func (r *Reader) TakeOver(prev *Reader) {
 		files[i] = &c
 	}
 	started := prev.started && prev.dir == r.dir && prev.pattern == r.pattern
+	idle := prev.idle
 	prev.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.files, r.started = files, started
+	r.files, r.started, r.idle = files, started, idle
 }
 
-// Run polls once and then every poll interval until ctx ends. A poll stuck in a file call delays its return by
-// at most stopWait after ctx ends; the poll is then left behind.
+// Idle returns a channel closed once no poll of r, or of the reader r waits for, runs.
+func (r *Reader) Idle() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.idle
+}
+
+// After makes r's first poll wait until idle, the Idle of a reader whose Run returned, is closed, so at most one
+// poll is stuck in a file call at a time. Call it before r.Run.
+func (r *Reader) After(idle <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.idle = idle
+}
+
+// Run polls once and then every poll interval until ctx ends, starting once Idle is closed. A poll stuck in a
+// file call delays its return by at most stopWait after ctx ends; the poll is then left behind and reports
+// nothing.
 func (r *Reader) Run(ctx context.Context) {
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.stopped = true
+	}()
+	select {
+	case <-r.Idle():
+	case <-ctx.Done():
+		return
+	}
 	for {
 		start := clock.Now()
 		done := make(chan struct{})
+		r.mu.Lock()
+		r.idle = done
+		r.mu.Unlock()
 		go func() {
 			defer close(done)
 			r.poll(ctx)
@@ -176,21 +211,19 @@ func (r *Reader) poll(ctx context.Context) {
 // read lists the directory, then reads the files oldest first within the byte budget of a poll.
 func (r *Reader) read(ctx context.Context, logger *slog.Logger) {
 	var counts [len(outcomes)]int
-	defer func() {
-		r.mu.Lock()
+	defer r.report(func() {
 		r.started = true
 		var lag int64
 		for _, t := range r.files {
 			lag += max(t.size-t.pos, 0)
 		}
-		r.mu.Unlock()
 		for i, n := range counts {
 			if n > 0 {
 				r.stats.LogLines(outcomes[i], n)
 			}
 		}
 		r.stats.LogLagBytes(lag)
-	}()
+	})
 
 	root, err := os.OpenRoot(r.dir)
 	if err != nil {
@@ -278,7 +311,9 @@ func (r *Reader) track(listed []os.FileInfo) []*tracked {
 	}
 	r.files = next
 	r.failing.Retain(func(k string) bool { return k == dirKey || names[k] })
-	r.stats.LogFiles(len(next))
+	if !r.stopped {
+		r.stats.LogFiles(len(next))
+	}
 	return slices.Clone(next)
 }
 
@@ -372,18 +407,29 @@ func (r *Reader) entry(ctx context.Context, logger *slog.Logger, name string, po
 		logger.Warn("convert a server log entry", "file", name, "offset", pos, "error", err)
 		return OutcomeInvalid, true
 	}
-	if ctx.Err() != nil {
-		return "", false
+	var o Outcome
+	if ctx.Err() == nil {
+		r.report(func() { o = r.sink(rec) })
 	}
-	o := r.sink(rec)
 	return o, o != ""
 }
 
 // fail counts a read error and logs it with logFn unless key's failure is already logged.
 func (r *Reader) fail(key string, logFn func()) {
-	r.stats.LogReadError()
-	if r.failing.Set(key) {
-		logFn()
+	r.report(func() {
+		r.stats.LogReadError()
+		if r.failing.Set(key) {
+			logFn()
+		}
+	})
+}
+
+// report calls fn with r.mu held unless Run returned.
+func (r *Reader) report(fn func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.stopped {
+		fn()
 	}
 }
 

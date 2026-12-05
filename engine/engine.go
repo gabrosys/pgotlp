@@ -255,9 +255,10 @@ type engine struct {
 
 	// The fields below belong to the control goroutine.
 	loop          *loopRun
-	eventLoop     *loopRun   // nil without events in the settings in force
-	logLoop       *loopRun   // nil without logs in the settings in force
-	logReader     *readerRun // nil without logs in the settings in force
+	eventLoop     *loopRun        // nil without events in the settings in force
+	logLoop       *loopRun        // nil without logs in the settings in force
+	logReader     *readerRun      // nil without logs in the settings in force
+	logIdle       <-chan struct{} // the Idle of the last reader stopped without a successor; nil without one
 	factsTimer    clock.Timer
 	earlyTimer    clock.Timer
 	lastFacts     time.Time
@@ -636,7 +637,10 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 	if old := e.logReader; old != nil {
 		stopRun(&old.loopRun)
 		r.TakeOver(old.reader)
+	} else if e.logIdle != nil {
+		r.After(e.logIdle)
 	}
+	e.logIdle = nil
 	e.logReader = &readerRun{reader: r, spec: spec, loopRun: goRun(ctx, "run the server log reader", func(ctx context.Context) error {
 		r.Run(ctx)
 		return nil
@@ -647,6 +651,7 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 func (e *engine) stopLogs() {
 	if e.logReader != nil {
 		stopRun(&e.logReader.loopRun)
+		e.logIdle = e.logReader.reader.Idle()
 		e.logReader = nil
 	}
 	if prev := e.logs.Swap(nil); prev != nil {
