@@ -189,7 +189,7 @@ type Logs struct {
 
 // LogRule selects server log entries: an entry matches when it matches every key the rule sets.
 type LogRule struct {
-	MinSeverity      string   `yaml:"minSeverity"`      // a level of logSeverities
+	MinSeverity      string   `yaml:"minSeverity"`      // DEBUG, INFO, NOTICE, WARNING, ERROR, LOG, FATAL or PANIC
 	BackendTypes     []string `yaml:"backendTypes"`     // path.Match patterns
 	Databases        []string `yaml:"databases"`        // path.Match patterns
 	Users            []string `yaml:"users"`            // path.Match patterns

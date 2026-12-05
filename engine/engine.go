@@ -528,7 +528,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 		// logExp is still set only when a panic stops apply before the events export loop takes it.
 		defer func() {
 			if logExp != nil {
-				shutdownLogExporter(ctx, logExp)
+				shutdownLogExporter(ctx, logExp, "shut down events exporter")
 			}
 		}()
 	}
@@ -547,7 +547,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 			// logsExp is still set only when a panic stops apply before the logs export loop takes it.
 			defer func() {
 				if logsExp != nil {
-					shutdownLogExporter(ctx, logsExp)
+					shutdownLogExporter(ctx, logsExp, "shut down logs exporter")
 				}
 			}()
 		}
@@ -690,12 +690,12 @@ func (e *engine) setEvents(ctx context.Context, s settings.Settings, res *resour
 	e.events.Store(next)
 }
 
-// shutdownLogExporter shuts exp down within shutdownTimeout and logs a failure.
-func shutdownLogExporter(ctx context.Context, exp *export.LogExporter) {
+// shutdownLogExporter shuts exp down within shutdownTimeout and logs a failure with msg.
+func shutdownLogExporter(ctx context.Context, exp *export.LogExporter, msg string) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
 	if err := exp.Shutdown(sctx); err != nil {
-		logctx.From(ctx).Error("shut down events exporter", "error", err, "otel.component.type", exp.ComponentType())
+		logctx.From(ctx).Error(msg, "error", err, "otel.component.type", exp.ComponentType())
 	}
 }
 
