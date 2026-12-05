@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -762,4 +763,126 @@ var _ = Describe("Loop", func() {
 			})
 		}
 	})
+})
+
+func logSettings(protocol, endpoint string) settings.Settings {
+	return settings.Settings{
+		Exporter: settings.Exporter{Protocol: protocol, Compression: "gzip", TLS: settings.TLS{MinVersion: "1.2"}},
+		Logs: &settings.Logs{
+			Endpoint:             endpoint,
+			ExportInterval:       10 * time.Second,
+			MaxRecordsPerRequest: 2,
+			Limits:               settings.LogLimits{MaxQueuedBytes: 64 << 20},
+			Timeout:              2 * time.Second,
+		},
+	}
+}
+
+// newLogHarness is an eventHarness whose queue and loop are those of the server log.
+func newLogHarness(seed uint64, s settings.Settings) *eventHarness {
+	GinkgoHelper()
+	h := &eventHarness{loopHarness: newLoopHarness(seed), pipe: export.NewEventPipeline(eventResource)}
+	h.queue = export.NewLogQueue(s.Logs.Limits.MaxQueuedBytes, h.stats)
+	e, err := export.NewLogsExporter(context.Background(), s, os.ReadFile)
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func(ctx SpecContext) { Expect(e.Shutdown(ctx)).To(Succeed()) })
+	h.eloop = export.NewLogLoop(h.queue, e, h.rnd, h.stats, s.Logs.ExportInterval, s.Logs.MaxRecordsPerRequest)
+	return h
+}
+
+// emitLogs is emit for server log records, which carry no query or database.
+func emitLogs(p *export.EventPipeline, first, n int) []export.EventRecord {
+	GinkgoHelper()
+	recs := emit(p, first, n, 1)
+	for i := range recs {
+		recs[i].Query, recs[i].Database = "", ""
+	}
+	return recs
+}
+
+// logsAttrs are the attributes otel.sdk.exporter.log.exported carries for the logs exporter sending to srv.
+func logsAttrs(protocol string, srv *otlptest.Server, extra ...attribute.KeyValue) []attribute.KeyValue {
+	GinkgoHelper()
+	attrs := logAttrs(protocol, srv, extra...)
+	attrs[1] = attribute.String("otel.component.name", strings.TrimSuffix(attrs[1].Value.AsString(), "/0")+"/1")
+	return attrs
+}
+
+// expectNoEventSeries checks that h reports no series of the events export.
+func expectNoEventSeries(h *eventHarness) {
+	GinkgoHelper()
+	got := h.collect()
+	for _, name := range []string{"pgotlp_event_queue_bytes", "pgotlp_last_event_export_success_timestamp_seconds"} {
+		g, _ := got[name].Data.(metricdata.Gauge[float64])
+		Expect(g.DataPoints).To(BeEmpty(), name)
+	}
+	dropped, _ := got["pgotlp_event_records_dropped_total"].Data.(metricdata.Sum[int64])
+	Expect(dropped.DataPoints).To(BeEmpty())
+	exported, _ := got["otel.sdk.exporter.log.exported"].Data.(metricdata.Sum[int64])
+	for _, p := range exported.DataPoints {
+		name, _ := p.Attributes.Value("otel.component.name")
+		Expect(name.AsString()).To(HaveSuffix("/1"))
+	}
+}
+
+var _ = Describe("Logs export", func() {
+	for _, protocol := range []string{settings.ProtocolHTTP, settings.ProtocolGRPC} {
+		It("log loop: sends at most maxRecordsPerRequest per request and counts a permanent error ("+protocol+")", func() {
+			srv := newLogServer(protocol)
+			h := newLogHarness(1, logSettings(protocol, logsEndpoint(protocol, srv)))
+			h.enqueue(emitLogs(h.pipe, 0, 5))
+			h.start()
+
+			h.stepUntilRequests(srv, 3)
+			reqs := srv.Requests()
+			Expect(reqs).To(HaveLen(3))
+			Expect([]int{reqs[0].Records(), reqs[1].Records(), reqs[2].Records()}).To(Equal([]int{2, 2, 1}))
+			Expect(bodyIDs(reqs)).To(Equal(seq(0, 5)))
+			Eventually(func() float64 {
+				return h.value("otel.sdk.exporter.log.exported", logsAttrs(protocol, srv)...)
+			}).Should(Equal(5.0))
+			Expect(h.value("pgotlp_log_queue_bytes")).To(BeZero())
+			Expect(h.value("pgotlp_last_log_export_success_timestamp_seconds")).NotTo(BeZero())
+
+			fail := otlptest.Response{HTTPStatus: http.StatusBadRequest}
+			errorType := "400"
+			if protocol == settings.ProtocolGRPC {
+				fail = otlptest.Response{Code: codes.InvalidArgument}
+				errorType = "InvalidArgument"
+			}
+			srv.Respond(fail)
+			h.enqueue(emitLogs(h.pipe, 5, 3))
+			h.stepUntilRequests(srv, 5)
+			Expect(bodyIDs(srv.Requests()[3:])).To(Equal(seq(5, 3)))
+			Eventually(func() float64 {
+				return h.value("pgotlp_log_records_dropped_total", attribute.String("reason", "export"))
+			}).Should(Equal(3.0))
+			Expect(h.value("otel.sdk.exporter.log.exported", logsAttrs(protocol, srv, attribute.String("error.type", errorType))...)).
+				To(Equal(3.0))
+			Expect(h.value("pgotlp_log_queue_bytes")).To(BeZero())
+			expectNoEventSeries(h)
+		})
+
+		It("log shutdown: makes one last export within the per-attempt timeout ("+protocol+")", func() {
+			srv := newLogServer(protocol)
+			block := make(chan struct{})
+			DeferCleanup(func() { close(block) })
+			srv.Respond(otlptest.Response{Block: block})
+			s := logSettings(protocol, logsEndpoint(protocol, srv))
+			s.Logs.ExportInterval, s.Logs.Timeout = 100*time.Second, 500*time.Millisecond
+			h := newLogHarness(1, s)
+			h.start()
+			Eventually(h.clk.HasWaiters).Should(BeTrue())
+			h.enqueue(emitLogs(h.pipe, 0, 1))
+
+			start := time.Now()
+			h.cancel()
+			Eventually(h.done, 2*time.Second).Should(Receive(BeNil()))
+			h.cancel = nil
+			Expect(time.Since(start)).To(BeNumerically("<", 500*time.Millisecond+300*time.Millisecond))
+			reqs := srv.Requests()
+			Expect(reqs).To(HaveLen(1))
+			Expect(bodyIDs(reqs)).To(Equal([]int{0}))
+		})
+	}
 })

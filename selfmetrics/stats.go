@@ -102,6 +102,19 @@ type Stats struct {
 	logsExported      map[pointKey]int64
 	lastEventExportOK float64
 	lastEventExportOn bool
+
+	logLines        map[string]int64
+	logDropped      map[string]int64
+	logQueueBytes   int64
+	logQueueSet     bool
+	logFiles        int64
+	logFilesSet     bool
+	logLag          int64
+	logLagSet       bool
+	logReadErrors   int64
+	logExported     map[pointKey]int64
+	lastLogExportOK float64
+	lastLogExportOn bool
 }
 
 // NewStats returns an empty store.
@@ -125,6 +138,10 @@ func NewStats() *Stats {
 		eventUnkept:      map[queryDB]int64{},
 		exported:         map[pointKey]int64{},
 		logsExported:     map[pointKey]int64{},
+
+		logLines:    map[string]int64{},
+		logDropped:  map[string]int64{},
+		logExported: map[pointKey]int64{},
 	}
 }
 
@@ -278,6 +295,67 @@ func (s *Stats) DropEventExport() {
 	s.eventQueueSet, s.lastEventExportOn = false, false
 }
 
+// LogLines adds n to the server log lines read with outcome.
+func (s *Stats) LogLines(outcome string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logLines[outcome] += int64(n)
+}
+
+// LogFiles records the number of server log files tracked.
+func (s *Stats) LogFiles(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logFiles, s.logFilesSet = int64(n), true
+}
+
+// LogLagBytes records the bytes of the tracked server log files not yet read.
+func (s *Stats) LogLagBytes(n int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logLag, s.logLagSet = n, true
+}
+
+// LogReadError counts one failed server log directory listing or file read.
+func (s *Stats) LogReadError() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logReadErrors++
+}
+
+// LogDropped adds n to the server log records dropped for a reason.
+func (s *Stats) LogDropped(reason string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logDropped[reason] += int64(n)
+}
+
+// LogQueueBytes records the bytes of the server log records waiting for export.
+func (s *Stats) LogQueueBytes(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logQueueBytes, s.logQueueSet = int64(n), true
+}
+
+// LogExport records one logs export request of r.Points records, r.Rejected of them rejected.
+// The last success time moves only when the backend accepted at least one record.
+func (s *Stats) LogExport(r ExportRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if addExported(s.logExported, r) {
+		s.lastLogExportOK, s.lastLogExportOn = timestamp(r.At), true
+	}
+}
+
+// RetainLogEndpoint drops the exported records of every logs exporter but the one given.
+func (s *Stats) RetainLogEndpoint(componentType, address string, port int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maps.DeleteFunc(s.logExported, func(k pointKey, _ int64) bool {
+		return k.componentType != componentType || k.address != address || k.port != port
+	})
+}
+
 // Retain drops the series of every query and database not in keep, and the interval of every
 // query no entry of keep has, so queries and databases that leave the plan stop reporting.
 func (s *Stats) Retain(keep map[QueryDatabase]bool) {
@@ -371,14 +449,21 @@ type point struct {
 	attrs []attribute.KeyValue
 }
 
-func exportAttrs(errorType, componentType, address string, port int) []attribute.KeyValue {
+// Component ids: the number after the slash in otel.component.name.
+const (
+	componentMetrics = 0 // the metrics exporter
+	componentEvents  = 0 // the events exporter
+	componentLogs    = 1 // the logs exporter
+)
+
+func exportAttrs(errorType, componentType string, id int, address string, port int) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 5)
 	if errorType != "" {
 		attrs = append(attrs, attribute.String("error.type", errorType))
 	}
 	return append(attrs,
 		attribute.String("otel.component.type", componentType),
-		attribute.String("otel.component.name", componentType+"/0"),
+		attribute.String("otel.component.name", componentType+"/"+strconv.Itoa(id)),
 		attribute.String("server.address", address),
 		attribute.Int("server.port", port),
 	)
@@ -389,7 +474,7 @@ func exportAttributes(r ExportRecord) []attribute.KeyValue {
 	if r.Outcome != OutcomeOK {
 		errorType = r.ErrorType
 	}
-	attrs := exportAttrs(errorType, r.ComponentType, r.ServerAddress, r.ServerPort)
+	attrs := exportAttrs(errorType, r.ComponentType, componentMetrics, r.ServerAddress, r.ServerPort)
 	if r.HTTPStatusCode != 0 {
 		attrs = append(attrs, attribute.Int("http.response.status_code", r.HTTPStatusCode))
 	}
@@ -498,7 +583,7 @@ func (s *Stats) points(name string) ([]point, bool) {
 		}
 	case "otel.sdk.exporter.metric_data_point.exported":
 		for k, v := range s.exported {
-			out = append(out, point{float64(v), exportAttrs(k.errorType, k.componentType, k.address, k.port)})
+			out = append(out, point{float64(v), exportAttrs(k.errorType, k.componentType, componentMetrics, k.address, k.port)})
 		}
 	case "pgotlp_event_queue_bytes":
 		if s.eventQueueSet {
@@ -506,11 +591,42 @@ func (s *Stats) points(name string) ([]point, bool) {
 		}
 	case "otel.sdk.exporter.log.exported":
 		for k, v := range s.logsExported {
-			out = append(out, point{float64(v), exportAttrs(k.errorType, k.componentType, k.address, k.port)})
+			out = append(out, point{float64(v), exportAttrs(k.errorType, k.componentType, componentEvents, k.address, k.port)})
+		}
+		for k, v := range s.logExported {
+			out = append(out, point{float64(v), exportAttrs(k.errorType, k.componentType, componentLogs, k.address, k.port)})
 		}
 	case "pgotlp_last_event_export_success_timestamp_seconds":
 		if s.lastEventExportOn {
 			out = append(out, point{value: s.lastEventExportOK})
+		}
+	case "pgotlp_log_lines_total":
+		for k, v := range s.logLines {
+			out = append(out, point{float64(v), []attribute.KeyValue{attribute.String("outcome", k)}})
+		}
+	case "pgotlp_log_records_dropped_total":
+		for k, v := range s.logDropped {
+			out = append(out, point{float64(v), []attribute.KeyValue{attribute.String("reason", k)}})
+		}
+	case "pgotlp_log_queue_bytes":
+		if s.logQueueSet {
+			out = append(out, point{value: float64(s.logQueueBytes)})
+		}
+	case "pgotlp_log_files":
+		if s.logFilesSet {
+			out = append(out, point{value: float64(s.logFiles)})
+		}
+	case "pgotlp_log_lag_bytes":
+		if s.logLagSet {
+			out = append(out, point{value: float64(s.logLag)})
+		}
+	case "pgotlp_log_read_errors_total":
+		if s.logReadErrors > 0 {
+			out = append(out, point{value: float64(s.logReadErrors)})
+		}
+	case "pgotlp_last_log_export_success_timestamp_seconds":
+		if s.lastLogExportOn {
+			out = append(out, point{value: s.lastLogExportOK})
 		}
 	default:
 		return nil, false

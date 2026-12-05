@@ -93,6 +93,13 @@ var _ = Describe("Stats", func() {
 		stats.EventExport(export)
 		export.Outcome, export.ErrorType = selfmetrics.OutcomeOK, ""
 		stats.EventExport(export)
+		stats.LogExport(export)
+		stats.LogLines("queued", 3)
+		stats.LogDropped("export", 1)
+		stats.LogQueueBytes(200)
+		stats.LogFiles(2)
+		stats.LogLagBytes(10)
+		stats.LogReadError()
 
 		got := collect()
 		optional := []string{"error.type", "http.response.status_code"}
@@ -131,6 +138,55 @@ var _ = Describe("Stats", func() {
 				}
 			}
 		}
+	})
+
+	It("component names", func() {
+		rec := selfmetrics.ExportRecord{
+			Outcome: selfmetrics.OutcomeOK, At: at, Points: 2,
+			ComponentType: "otlp_grpc_log_exporter", ServerAddress: "c", ServerPort: 4317,
+		}
+		stats.EventExport(rec)
+		rec.At, rec.Points = at.Add(time.Minute), 3
+		stats.LogExport(rec)
+
+		got := collect()
+		Expect(points(got["otel.sdk.exporter.log.exported"])).To(Equal(map[string]float64{
+			"otel.component.name=otlp_grpc_log_exporter/0,otel.component.type=otlp_grpc_log_exporter,server.address=c,server.port=4317": 2,
+			"otel.component.name=otlp_grpc_log_exporter/1,otel.component.type=otlp_grpc_log_exporter,server.address=c,server.port=4317": 3,
+		}))
+		Expect(points(got["pgotlp_last_event_export_success_timestamp_seconds"])).To(Equal(map[string]float64{"": float64(at.Unix())}))
+		Expect(points(got["pgotlp_last_log_export_success_timestamp_seconds"])).
+			To(Equal(map[string]float64{"": float64(at.Add(time.Minute).Unix())}))
+
+		stats.RetainEventEndpoint("otlp_grpc_log_exporter", "c", 4318)
+		Expect(points(collect()["otel.sdk.exporter.log.exported"])).To(Equal(map[string]float64{
+			"otel.component.name=otlp_grpc_log_exporter/1,otel.component.type=otlp_grpc_log_exporter,server.address=c,server.port=4317": 3,
+		}))
+		stats.RetainLogEndpoint("otlp_grpc_log_exporter", "c", 4318)
+		exported, _ := collect()["otel.sdk.exporter.log.exported"].Data.(metricdata.Sum[int64])
+		Expect(exported.DataPoints).To(BeEmpty())
+	})
+
+	It("records server log values", func() {
+		stats.LogLines("queued", 3)
+		stats.LogLines("queued", 2)
+		stats.LogLines("too_large", 1)
+		stats.LogDropped("export", 4)
+		stats.LogQueueBytes(100)
+		stats.LogFiles(2)
+		stats.LogLagBytes(1 << 40)
+		stats.LogReadError()
+		stats.LogReadError()
+
+		got := collect()
+		Expect(points(got["pgotlp_log_lines_total"])).To(Equal(map[string]float64{"outcome=queued": 5, "outcome=too_large": 1}))
+		Expect(points(got["pgotlp_log_records_dropped_total"])).To(Equal(map[string]float64{"reason=export": 4}))
+		Expect(points(got["pgotlp_log_queue_bytes"])).To(Equal(map[string]float64{"": 100}))
+		Expect(points(got["pgotlp_log_files"])).To(Equal(map[string]float64{"": 2}))
+		Expect(points(got["pgotlp_log_lag_bytes"])).To(Equal(map[string]float64{"": 1 << 40}))
+		Expect(points(got["pgotlp_log_read_errors_total"])).To(Equal(map[string]float64{"": 2}))
+		eventBytes, _ := got["pgotlp_event_queue_bytes"].Data.(metricdata.Gauge[float64])
+		Expect(eventBytes.DataPoints).To(BeEmpty())
 	})
 
 	It("records query values", func() {

@@ -20,8 +20,12 @@ import (
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/serverlog"
 	"github.com/gabrosys/pgotlp/safe"
+	"github.com/gabrosys/pgotlp/selfmetrics"
 	"github.com/gabrosys/pgotlp/settings"
 )
+
+// The engine passes its self-metrics to the reader.
+var _ serverlog.Stats = (*selfmetrics.Stats)(nil)
 
 // fakeStats records what a reader reports.
 type fakeStats struct {

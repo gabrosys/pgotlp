@@ -25,7 +25,7 @@ import (
 )
 
 // Outcome is what became of a line read.
-type Outcome string
+type Outcome = string
 
 // The outcomes of a line.
 const (
