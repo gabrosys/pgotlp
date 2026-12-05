@@ -31,6 +31,7 @@ const (
 	dataDir    = "/tmp/pgdata"
 	holdFile   = "/tmp/pg-hold"
 	socketDir  = "/var/run/postgresql"
+	logDir     = "/tmp/pglog"
 	readyTries = 300
 )
 
@@ -47,14 +48,15 @@ type Postgres struct {
 
 // Start runs PostgreSQL from image (POSTGRES_IMAGE) with initdb and postgres under a shell
 // that can stop and start the server without stopping the container, so the host port stays.
-func Start(ctx context.Context, image string) (*Postgres, error) {
-	c, err := testcontainers.Run(ctx, image,
+// Options such as WithJSONLog apply after Start's own.
+func Start(ctx context.Context, image string, opts ...testcontainers.ContainerCustomizer) (*Postgres, error) {
+	c, err := testcontainers.Run(ctx, image, append([]testcontainers.ContainerCustomizer{
 		testcontainers.WithConfigModifier(func(c *container.Config) { c.User = "postgres" }), // initdb refuses root
-		testcontainers.WithCmd("bash", "-c", serverScript),
+		testcontainers.WithCmd("bash", "-c", serverScript, "server.sh"),
 		testcontainers.WithEnv(map[string]string{"PGDATA": dataDir, "HOLD": holdFile}),
 		testcontainers.WithExposedPorts("5432/tcp"),
 		testcontainers.WithWaitStrategy(wait.ForLog("database system is ready to accept connections")),
-	)
+	}, opts...)...)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("start container: %w", err), Terminate(ctx, c))
 	}
@@ -81,6 +83,47 @@ func Start(ctx context.Context, image string) (*Postgres, error) {
 		}
 	}
 	return p, nil
+}
+
+// LogDir creates a directory for WithJSONLog that the container's postgres user can write. It is under
+// the user's cache directory because Docker in a VM, such as Colima, shares only the home directory.
+func LogDir() (string, error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("find the cache directory: %w", err)
+	}
+	parent := filepath.Join(cache, "pgotlp-test")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", fmt.Errorf("create %s: %w", parent, err)
+	}
+	dir, err := os.MkdirTemp(parent, "pglog-")
+	if err != nil {
+		return "", fmt.Errorf("create the log directory: %w", err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil { //nolint:gosec // the container's postgres user, another uid, writes it
+		return "", errors.Join(fmt.Errorf("open up %s: %w", dir, err), os.Remove(dir))
+	}
+	return dir, nil
+}
+
+// WithJSONLog makes the server write its log as jsonlog files, readable by everyone and timestamped in UTC,
+// into dir on the host, and passes each of settings, such as "log_statement=all", as a -c option. Start then
+// waits for pg_isready, since the server's own log no longer reaches the container's output.
+func WithJSONLog(dir string, settings ...string) testcontainers.CustomizeRequestOption {
+	args := []string{
+		"-c", "logging_collector=on", "-c", "log_destination=jsonlog", "-c", "log_directory=" + logDir,
+		"-c", "log_file_mode=0644", "-c", "log_timezone=UTC",
+	}
+	for _, s := range settings {
+		args = append(args, "-c", s)
+	}
+	return func(req *testcontainers.GenericContainerRequest) error {
+		req.Cmd = append(req.Cmd, args...)
+		req.WaitingFor = wait.ForExec([]string{"pg_isready", "-h", socketDir, "-q"})
+		return testcontainers.WithHostConfigModifier(func(hc *container.HostConfig) {
+			hc.Binds = append(hc.Binds, dir+":"+logDir)
+		})(req)
+	}
 }
 
 // Terminate removes the container, with its volumes, and wraps the error.

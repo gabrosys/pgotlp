@@ -1,5 +1,6 @@
 # shellcheck shell=bash
 # Runs PostgreSQL under a loop so that it can be stopped and started without stopping the container.
+# The arguments go to postgres.
 set -euo pipefail
 
 pid=
@@ -20,7 +21,7 @@ while true; do
   while [ -e "${HOLD:?}" ]; do
     sleep 0.2
   done
-  postgres -D "${PGDATA:?}" -c listen_addresses='*' &
+  postgres -D "${PGDATA:?}" -c listen_addresses='*' "$@" &
   pid=$!
   wait "$pid" || true
   pid=
