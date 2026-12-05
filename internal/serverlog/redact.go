@@ -10,8 +10,8 @@ const mask = "xxxxx"
 // keyword is the word redaction looks for, in any case.
 const keyword = "password"
 
-// redact replaces the string literal after the keyword PASSWORD and its comments, and the value of password= in a
-// connection string, with mask. It returns s itself when nothing matches, and runs in time linear in len(s).
+// redact replaces the string literal after the keyword PASSWORD, with the comments before it, and the value of
+// password= in a connection string, with mask. It returns s itself when nothing matches, and runs in time linear in len(s).
 func redact(s string) string {
 	var b strings.Builder
 	done := 0 // s[:done] is in b
@@ -29,11 +29,14 @@ func redact(s string) string {
 			start = skipSpace(s, j+1)
 			end = connValueEnd(s, start)
 		} else {
-			start = skipComments(s, j)
-			end = literalEnd(s, start)
+			lit := skipComments(s, j)
+			start, end = j, literalEnd(s, lit)
+			if end == lit {
+				i = lit - 1 // a keyword in the comments skipped is not looked at again: the scan stays linear
+				continue
+			}
 		}
 		if end == start {
-			i = start - 1 // a keyword in the comments skipped is not looked at again: the scan stays linear
 			continue
 		}
 		b.WriteString(s[done:start])

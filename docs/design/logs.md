@@ -69,7 +69,7 @@ logs:
 
 The server log can hold a password in clear text: `ALTER ROLE ... PASSWORD '...'` in `message` under `log_statement`, and in `statement`, `detail`, `context` or `internal_query` when such a statement fails. The log backend's readers would gain passwords they can't read on the server. Redaction and `logs.dropFields` limit that:
 
-- Redaction is always on. In every string value, the string literal that follows the keyword `PASSWORD` (any case, after any comments, with the `E''`, `U&''` and dollar-quoted forms) and the value of `password=` in a connection string, also when the connection string is itself an SQL literal with `''` quotes, become `xxxxx`. A password in any other literal stays.
+- Redaction is always on. In every string value, the string literal after the keyword `PASSWORD` (any case; `''`, `E''`, `U&''` or dollar-quoted), with any comments between them, becomes `xxxxx`. So does the value of `password=` in a connection string, also when the connection string is itself an SQL literal with `''` quotes. A password in any other literal stays.
 - `logs.dropFields` lists entry keys to leave out of the record. `message` can't be dropped.
 
 ## The record
