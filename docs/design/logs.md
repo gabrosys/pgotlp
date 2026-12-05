@@ -119,7 +119,7 @@ Every record also carries `db.system.name` = `postgresql`.
 |---|---|---|---|
 | `limits.maxFiles` | 8 | 1 to 64 | Files tracked |
 | `limits.maxLineBytes` | 64 KiB | 1 KiB to 1 MiB | A longer line is dropped as `too_large` |
-| `limits.maxBytesPerPoll` | 1 MiB | `maxLineBytes` to 16 MiB | Bytes read in one poll |
+| `limits.maxBytesPerPoll` | 1 MiB | `maxLineBytes` to 16 MiB | Bytes read in one poll, and at least `maxLineBytes` + 1, so a line of `maxLineBytes` and its newline fit |
 | `limits.maxQueuedBytes` | 4 MiB | 64 KiB to 64 MiB | Record bytes waiting for export, counted as for events ([events.md](events.md#bounds)) |
 
 The server log holds at most `maxQueuedBytes`, one read buffer, one line of `maxLineBytes` and the state of `maxFiles` files.
