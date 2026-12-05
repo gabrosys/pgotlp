@@ -182,6 +182,14 @@ func newHarness(mod func(*settings.Logs)) *harness {
 		logs:  &syncBuffer{},
 	}
 	Expect(os.Mkdir(h.dir, 0o700)).To(Succeed())
+	h.r = h.newReader(mod)
+	h.ctx = logctx.Into(context.Background(),
+		slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	return h
+}
+
+// newReader builds a reader of h's directory, sink and stats with the default logs settings changed by mod.
+func (h *harness) newReader(mod func(*settings.Logs)) *serverlog.Reader {
 	l := settings.DefaultLogs()
 	l.Directory = h.dir
 	l.PollInterval = 100 * time.Millisecond
@@ -190,10 +198,14 @@ func newHarness(mod func(*settings.Logs)) *harness {
 	}
 	rules, err := serverlog.NewRules(l)
 	Expect(err).NotTo(HaveOccurred())
-	h.r = serverlog.NewReader(l, rules, h.sink.accept, h.stats)
-	h.ctx = logctx.Into(context.Background(),
-		slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	return h
+	return serverlog.NewReader(l, rules, h.sink.accept, h.stats)
+}
+
+// replace makes a reader built with mod take over from h's reader, as a reload does.
+func (h *harness) replace(mod func(*settings.Logs)) {
+	r := h.newReader(mod)
+	r.TakeOver(h.r)
+	h.r = r
 }
 
 func (h *harness) poll() { h.r.Poll(h.ctx) }
@@ -443,6 +455,28 @@ var _ = Describe("Reader", func() {
 			serverlog.OutcomeQueued: 2, serverlog.OutcomeTooLarge: 1,
 		}))
 		Expect(h.stats.Lag()).To(BeZero())
+	})
+
+	It("reload keeps reading new files from 0", func() {
+		h := newHarness(nil)
+		h.add("a.json", "old")
+		h.poll()
+		h.add("b.json", "one")
+		h.replace(func(l *settings.Logs) { l.Limits.MaxLineBytes = 2048 })
+		h.poll()
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"one"}))
+	})
+
+	It("reload of the pattern starts new files at their size", func() {
+		h := newHarness(nil)
+		h.add("a.json", "old")
+		h.poll()
+		h.add("a.json", "a")
+		h.add("b.json", "b")
+		h.replace(func(l *settings.Logs) { l.Files = "?.json" })
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"a"}))
 	})
 
 	It("missing directory", func() {

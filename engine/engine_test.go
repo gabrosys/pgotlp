@@ -1061,6 +1061,22 @@ var _ = Describe("The server log", func() {
 		Expect(builds()).To(Equal([]int{1, 1, 1, 2}))
 	})
 
+	It("logs reload poll interval reads new files from 0", func() {
+		dir := GinkgoT().TempDir()
+		slow := func(doc string) string { return strings.Replace(doc, "pollInterval: 100ms\n", "pollInterval: 1m\n", 1) }
+		h, builds := startLogs(dir, nil, 0, slow, runOptions{})
+
+		// Created after the old reader's last poll.
+		appendEntry(filepath.Join(dir, "pg-2.json"), "LOG", "new")
+		h.cfg.set(func() {
+			h.cfg.doc = strings.Replace(logsSettings(h.srv.URL, h.srv.URL, dir), "pollInterval: 100ms\n", "pollInterval: 59s\n", 1)
+		})
+		h.change()
+		h.advance(sent(h.srv, "new"))
+		Expect(logBodies(h.srv)).To(Equal([]string{"new"}))
+		Expect(builds()).To(Equal([]int{1, 1, 1, 2}))
+	})
+
 	It("log record over maxQueuedBytes", func() {
 		dir := GinkgoT().TempDir()
 		file := filepath.Join(dir, "pg-1.json")

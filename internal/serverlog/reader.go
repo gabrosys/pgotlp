@@ -120,7 +120,8 @@ func openFile(root *os.Root, name string) (file, error) {
 func (r *Reader) SetRules(rules *Rules) { r.rules.Store(rules) }
 
 // TakeOver gives r the positions prev holds, so the files r's first poll finds among them keep their position.
-// Call it before r.Run and after prev.Run returns.
+// With the same directory and pattern, a file r finds later starts at 0, as in prev. Call it before r.Run and
+// after prev.Run returns.
 func (r *Reader) TakeOver(prev *Reader) {
 	prev.mu.Lock()
 	files := make([]*tracked, len(prev.files))
@@ -128,10 +129,11 @@ func (r *Reader) TakeOver(prev *Reader) {
 		c := *t
 		files[i] = &c
 	}
+	started := prev.started && prev.dir == r.dir && prev.pattern == r.pattern
 	prev.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.files = files
+	r.files, r.started = files, started
 }
 
 // Run polls once and then every poll interval until ctx ends. A poll stuck in a file call delays its return by
