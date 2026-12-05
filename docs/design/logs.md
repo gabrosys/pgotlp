@@ -24,8 +24,8 @@ A file is opened, read and closed in each poll, so no descriptor outlives a poll
 
 | Event | Position |
 |---|---|
-| A file matched at the first poll after start, or after `logs.directory` or `logs.files` changes; a reload that changes neither keeps the positions and reads a new file from 0 | Its size at that poll: entries written before are not sent |
-| A file that appears later | 0 |
+| A file matched at the first poll after start, or after `logs.directory` or `logs.files` changes | Its size at that poll: entries written before are not sent |
+| A file that appears later, also across a reload that changes neither `logs.directory` nor `logs.files` | 0 |
 | A file whose size drops below its position | 0, because the server truncated it (`log_truncate_on_rotation`) |
 | A file that leaves the newest `limits.maxFiles`, or is removed | Forgotten, with its unread bytes |
 
@@ -33,7 +33,7 @@ Positions live in memory only. Cost: entries written while no engine runs, and t
 
 A full queue pauses reading. A record larger than `limits.maxQueuedBytes`, which no queue state can take, is dropped and counted as `too_large` instead. The entries wait in their file, and `pgotlp_log_lag_bytes` shows how far behind the reader is.
 
-A missing or unreadable directory, and a file that fails to open or read, are logged once until they recover and counted in `pgotlp_log_read_errors_total`; the reader tries again at the next poll. Log lines about the server log name the file and a byte offset, and never quote an entry. At shutdown, and when a reload replaces the reader, the engine waits at most 2 s for a reader stuck in a file call, such as a read on a hung network mount, and then goes on without it. The stuck poll keeps its descriptors and buffer until the call returns, reports nothing after that, and the next reader doesn't poll until it has returned, so at most one poll is stuck at a time.
+A missing or unreadable directory, and a file that fails to open or read, are logged once until they recover and counted in `pgotlp_log_read_errors_total`; the reader tries again at the next poll. Log lines about the server log name the file and a byte offset, and never quote an entry. At shutdown, and when a reload replaces the reader, the engine waits at most 2 s for a reader stuck in a file call, such as a read on a hung network mount, and then goes on without it. The stuck poll keeps its descriptors and buffer until the call returns, reports nothing after that, and the next reader doesn't poll until it has returned, so within one `engine.Run` at most one poll is stuck at a time.
 
 ## Parsing
 
