@@ -295,6 +295,15 @@ func (s *Stats) DropEventExport() {
 	s.eventQueueSet, s.lastEventExportOn = false, false
 }
 
+// DropLogExport drops the gauges and exported records of the server log: files, lag, queue bytes,
+// heartbeat and the logs exporter's otel.sdk.exporter.log.exported series.
+func (s *Stats) DropLogExport() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.logExported)
+	s.logQueueSet, s.logFilesSet, s.logLagSet, s.lastLogExportOn = false, false, false, false
+}
+
 // LogLines adds n to the server log lines read with outcome.
 func (s *Stats) LogLines(outcome string, n int) {
 	s.mu.Lock()

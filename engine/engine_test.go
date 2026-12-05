@@ -994,6 +994,35 @@ var _ = Describe("The server log", func() {
 		Expect(builds()).To(Equal([]int{1, 1, 1, 1}))
 	})
 
+	It("log exporter series stop when logs are removed", func() {
+		dir := GinkgoT().TempDir()
+		file := filepath.Join(dir, "pg-1.json")
+		h, _ := startLogs(dir, nil, 0, func(doc string) string { return doc }, runOptions{})
+		gauges := []string{
+			"pgotlp_log_files", "pgotlp_log_lag_bytes", "pgotlp_log_queue_bytes",
+			"pgotlp_last_log_export_success_timestamp_seconds",
+		}
+		appendEntry(file, "LOG", "a")
+		h.advance(sent(h.srv, "a"))
+		h.advance(func() bool {
+			reqs := metricRequests(h.requests())
+			return len(reqs) > 0 && len(requestPoints(reqs[len(reqs)-1], "pgotlp_last_log_export_success_timestamp_seconds")) == 1
+		})
+
+		h.cfg.set(func() { h.cfg.doc = fastSettings(h.srv.URL) })
+		h.change()
+		n := len(metricRequests(h.requests()))
+		h.advanceBy(time.Second, func() bool { return len(metricRequests(h.requests())) >= n+3 })
+		reqs := metricRequests(h.requests())
+		lastReq := reqs[len(reqs)-1]
+		for _, name := range gauges {
+			Expect(requestPoints(lastReq, name)).To(BeEmpty(), name)
+		}
+		for _, p := range requestPoints(lastReq, "otel.sdk.exporter.log.exported") {
+			Expect(p.attrs["otel.component.name"]).NotTo(HaveSuffix("/1"))
+		}
+	})
+
 	It("logs without PostgreSQL", func() {
 		dir := GinkgoT().TempDir()
 		file := filepath.Join(dir, "pg-1.json")

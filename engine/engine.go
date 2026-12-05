@@ -646,6 +646,7 @@ func (e *engine) stopLogs() {
 		prev.queue.Close()
 	}
 	stopRun(&e.logLoop)
+	e.stats.DropLogExport()
 }
 
 // setEvents points the event runs at the events export of s, and stops it and drops its series when s
