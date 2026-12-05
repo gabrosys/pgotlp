@@ -1,0 +1,407 @@
+package serverlog
+
+import (
+	"bufio"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/gabrosys/pgotlp/internal/clock"
+	"github.com/gabrosys/pgotlp/internal/latch"
+	"github.com/gabrosys/pgotlp/internal/logctx"
+	"github.com/gabrosys/pgotlp/safe"
+	"github.com/gabrosys/pgotlp/settings"
+)
+
+// Outcome is what became of a line read.
+type Outcome string
+
+// The outcomes of a line.
+const (
+	OutcomeQueued   Outcome = "queued"
+	OutcomeFiltered Outcome = "filtered"
+	OutcomeInvalid  Outcome = "invalid"
+	OutcomeTooLarge Outcome = "too_large"
+)
+
+// outcomes lists the outcomes in the order of lineCounts.
+var outcomes = [...]Outcome{OutcomeQueued, OutcomeFiltered, OutcomeInvalid, OutcomeTooLarge}
+
+// Stats receives the reader's self-metrics.
+type Stats interface {
+	LogLines(o Outcome, n int) // n lines read with outcome o
+	LogFiles(n int)            // files tracked
+	LogLagBytes(n int64)       // bytes of tracked files not yet read, at the end of a poll
+	LogReadError()             // a failed directory listing or file read
+}
+
+const (
+	// stopWait bounds the wait at shutdown for a poll stuck in a file call.
+	stopWait = 2 * time.Second
+	// listChunk is the number of directory entries read at once.
+	listChunk = 256
+	// dirKey is the latch key of the directory; any other key is a file name.
+	dirKey = ""
+)
+
+// file is the part of *os.File the reader uses.
+type file interface {
+	io.ReaderAt
+	Stat() (os.FileInfo, error)
+	Close() error
+}
+
+// Reader polls the jsonlog files of a directory and passes the entries the rules select to a sink.
+type Reader struct {
+	dir      string
+	pattern  string
+	interval time.Duration
+	limits   settings.LogLimits
+	sink     func(Record) bool
+	stats    Stats
+	rules    atomic.Pointer[Rules]
+	open     func(root *os.Root, name string) (file, error)
+	buf      *bufio.Reader       // used by one poll at a time
+	failing  latch.Latch[string] // read failures logged and not recovered: dirKey or a file name
+
+	mu      sync.Mutex // guards files, started and the fields of each tracked
+	files   []*tracked // newest first
+	started bool       // a poll ran: a file seen later starts at 0
+}
+
+// tracked is a file the reader follows.
+type tracked struct {
+	name     string
+	info     os.FileInfo // from the listing: the file's identity
+	size     int64
+	pos      int64
+	skipping bool // pos is inside a line longer than maxLineBytes
+}
+
+// NewReader returns a reader of l's directory and files that passes the records rules select to sink, which
+// returns false when it has no room. Its first poll starts each file at its size.
+func NewReader(l settings.Logs, rules *Rules, sink func(Record) bool, stats Stats) *Reader {
+	r := &Reader{
+		dir:      l.Directory,
+		pattern:  l.Files,
+		interval: l.PollInterval,
+		limits:   l.Limits,
+		sink:     sink,
+		stats:    stats,
+		open:     openFile,
+		buf:      bufio.NewReaderSize(nil, l.Limits.MaxLineBytes+1),
+	}
+	r.rules.Store(rules)
+	return r
+}
+
+// openFile opens name in root without blocking on a FIFO.
+func openFile(root *os.Root, name string) (file, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open: %w", err)
+	}
+	return f, nil
+}
+
+// SetRules makes rules apply from the next line read.
+func (r *Reader) SetRules(rules *Rules) { r.rules.Store(rules) }
+
+// TakeOver gives r the positions prev holds, so the files r's first poll finds among them keep their position.
+// Call it before r.Run and after prev.Run returns.
+func (r *Reader) TakeOver(prev *Reader) {
+	prev.mu.Lock()
+	files := make([]*tracked, len(prev.files))
+	for i, t := range prev.files {
+		c := *t
+		files[i] = &c
+	}
+	prev.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.files = files
+}
+
+// Run polls once and then every poll interval until ctx ends. A poll stuck in a file call delays its return by
+// at most stopWait after ctx ends; the poll is then left behind.
+func (r *Reader) Run(ctx context.Context) {
+	for {
+		start := clock.Now()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.poll(ctx)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			wait := clock.NewTimer(stopWait)
+			select {
+			case <-done:
+			case <-wait.C():
+			}
+			wait.Stop()
+			return
+		}
+		timer := clock.NewTimer(start.Add(r.interval).Sub(clock.Now()))
+		select {
+		case <-timer.C():
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
+}
+
+// poll reads what the tracked files gained since the last poll; a panic is logged and ends the poll.
+func (r *Reader) poll(ctx context.Context) {
+	logger := logctx.From(ctx)
+	safe.Call(logger, "server log poll", func() { r.read(ctx, logger) })
+}
+
+// read lists the directory, then reads the files oldest first within the byte budget of a poll.
+func (r *Reader) read(ctx context.Context, logger *slog.Logger) {
+	var counts [len(outcomes)]int
+	defer func() {
+		r.mu.Lock()
+		r.started = true
+		var lag int64
+		for _, t := range r.files {
+			lag += max(t.size-t.pos, 0)
+		}
+		r.mu.Unlock()
+		for i, n := range counts {
+			if n > 0 {
+				r.stats.LogLines(outcomes[i], n)
+			}
+		}
+		r.stats.LogLagBytes(lag)
+	}()
+
+	root, err := os.OpenRoot(r.dir)
+	if err != nil {
+		r.fail(dirKey, func() { logger.Warn("open the server log directory", "directory", r.dir, "error", err) })
+		return
+	}
+	defer r.close(logger, root, dirKey)
+	listed, err := r.list(logger, root)
+	if err != nil {
+		r.fail(dirKey, func() { logger.Warn("list the server log directory", "directory", r.dir, "error", err) })
+		return
+	}
+	r.recovered(logger, dirKey)
+
+	files := r.track(listed)
+	// A line may need maxLineBytes and its newline in one poll.
+	budget := int64(max(r.limits.MaxBytesPerPoll, r.limits.MaxLineBytes+1))
+	for _, t := range slices.Backward(files) {
+		n, stop := r.readFile(ctx, logger, root, t, budget, &counts)
+		budget -= n
+		if stop || budget <= 0 || ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// list returns the maxFiles matching regular files of root with the newest modification times, newest first.
+func (r *Reader) list(logger *slog.Logger, root *os.Root) ([]os.FileInfo, error) {
+	d, err := root.Open(".")
+	if err != nil {
+		return nil, fmt.Errorf("open: %w", err)
+	}
+	defer r.close(logger, d, dirKey)
+	newer := func(a, b os.FileInfo) int {
+		return cmp.Or(b.ModTime().Compare(a.ModTime()), cmp.Compare(a.Name(), b.Name()))
+	}
+	keep := make([]os.FileInfo, 0, r.limits.MaxFiles+1)
+	for {
+		entries, err := d.ReadDir(listChunk)
+		for _, e := range entries {
+			if matched, merr := path.Match(r.pattern, e.Name()); merr != nil || !matched || !e.Type().IsRegular() {
+				continue
+			}
+			info, err := root.Lstat(e.Name())
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // removed since the listing
+			}
+			if err != nil {
+				return nil, fmt.Errorf("lstat: %w", err)
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			i, _ := slices.BinarySearchFunc(keep, info, newer)
+			keep = slices.Insert(keep, i, info)
+			keep = keep[:min(len(keep), r.limits.MaxFiles)]
+		}
+		if errors.Is(err, io.EOF) {
+			return keep, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read: %w", err)
+		}
+	}
+}
+
+// track makes listed the tracked files, keeping the position of each file already tracked, and returns them.
+func (r *Reader) track(listed []os.FileInfo) []*tracked {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	next := make([]*tracked, 0, len(listed))
+	names := make(map[string]bool, len(listed))
+	for _, info := range listed {
+		i := slices.IndexFunc(r.files, func(t *tracked) bool { return t != nil && os.SameFile(t.info, info) })
+		t := &tracked{}
+		if i >= 0 {
+			t, r.files[i] = r.files[i], nil
+		} else if !r.started {
+			t.pos = info.Size()
+		}
+		t.name, t.info, t.size = info.Name(), info, info.Size()
+		next = append(next, t)
+		names[t.name] = true
+	}
+	r.files = next
+	r.failing.Retain(func(k string) bool { return k == dirKey || names[k] })
+	r.stats.LogFiles(len(next))
+	return slices.Clone(next)
+}
+
+// readFile reads t's whole lines from its position, at most budget bytes, and returns the bytes read and whether
+// the poll stops: the sink has no room or ctx ended.
+func (r *Reader) readFile(
+	ctx context.Context, logger *slog.Logger, root *os.Root, t *tracked, budget int64, counts *[len(outcomes)]int,
+) (int64, bool) {
+	r.mu.Lock()
+	name, pos, skipping := t.name, t.pos, t.skipping
+	r.mu.Unlock()
+	failed := func(what string, err error) (int64, bool) {
+		r.fail(name, func() { logger.Warn(what, "file", name, "offset", pos, "error", err) })
+		return 0, false
+	}
+
+	f, err := r.open(root, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false // renamed or removed since the listing
+	}
+	if err != nil {
+		return failed("open a server log file", err)
+	}
+	defer r.close(logger, f, name)
+	info, err := f.Stat()
+	if err != nil {
+		return failed("stat a server log file", err)
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(info, t.info) {
+		return 0, false // replaced since the listing
+	}
+	size := info.Size()
+	if size < pos {
+		pos, skipping = 0, false // truncated
+	}
+	save := func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		t.size, t.pos, t.skipping = size, pos, skipping
+	}
+	save()
+
+	n := min(size-pos, budget)
+	r.buf.Reset(io.NewSectionReader(f, pos, n))
+	for {
+		line, err := r.buf.ReadSlice('\n')
+		switch {
+		case err == nil && skipping:
+			skipping = false // the end of a line too large
+		case err == nil:
+			o, ok := r.entry(ctx, logger, name, pos, line[:len(line)-1])
+			if !ok {
+				return n, true
+			}
+			counts[slices.Index(outcomes[:], o)]++
+		case errors.Is(err, bufio.ErrBufferFull) || errors.Is(err, io.EOF) && len(line) > r.limits.MaxLineBytes:
+			if !skipping {
+				counts[slices.Index(outcomes[:], OutcomeTooLarge)]++
+				skipping = true
+			}
+		case errors.Is(err, io.EOF):
+			if skipping {
+				pos += int64(len(line))
+			}
+			save()
+			r.recovered(logger, name)
+			return n, false // the rest of a partial line waits for the next poll
+		default:
+			save()
+			return failed("read a server log file", err)
+		}
+		pos += int64(len(line))
+		save()
+	}
+}
+
+// entry passes the entry of line, at offset pos of file name, to the sink when the rules select it, and returns
+// the line's outcome; false when the sink has no room or ctx ended, so the line is read again.
+func (r *Reader) entry(ctx context.Context, logger *slog.Logger, name string, pos int64, line []byte) (Outcome, bool) {
+	e, err := Parse(line)
+	if err != nil {
+		return OutcomeInvalid, true
+	}
+	rules := r.rules.Load()
+	if !rules.Select(e) {
+		return OutcomeFiltered, true
+	}
+	rules.Drop(e)
+	rec, err := NewRecord(e, clock.Now())
+	if err != nil {
+		logger.Warn("convert a server log entry", "file", name, "offset", pos, "error", err)
+		return OutcomeInvalid, true
+	}
+	if ctx.Err() != nil || !r.sink(rec) {
+		return "", false
+	}
+	return OutcomeQueued, true
+}
+
+// fail counts a read error and logs it with logFn unless key's failure is already logged.
+func (r *Reader) fail(key string, logFn func()) {
+	r.stats.LogReadError()
+	if r.failing.Set(key) {
+		logFn()
+	}
+}
+
+// recovered logs that key reads again when its failure was logged.
+func (r *Reader) recovered(logger *slog.Logger, key string) {
+	if !r.failing.Clear(key) {
+		return
+	}
+	if key == dirKey {
+		logger.Info("reading the server log directory again", "directory", r.dir)
+		return
+	}
+	logger.Info("reading a server log file again", "file", key)
+}
+
+// close closes c, the file name or the directory for dirKey, and logs a failure.
+func (r *Reader) close(logger *slog.Logger, c io.Closer, name string) {
+	err := c.Close()
+	switch {
+	case err == nil:
+	case name == dirKey:
+		logger.Warn("close the server log directory", "directory", r.dir, "error", err)
+	default:
+		logger.Warn("close a server log file", "file", name, "error", err)
+	}
+}

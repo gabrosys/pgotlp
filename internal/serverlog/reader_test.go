@@ -1,0 +1,598 @@
+package serverlog_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/gabrosys/pgotlp/internal/logctx"
+	"github.com/gabrosys/pgotlp/internal/serverlog"
+	"github.com/gabrosys/pgotlp/safe"
+	"github.com/gabrosys/pgotlp/settings"
+)
+
+// fakeStats records what a reader reports.
+type fakeStats struct {
+	mu         sync.Mutex // guards the fields below
+	lines      map[serverlog.Outcome]int
+	files      int
+	lag        int64
+	lagCalls   int
+	readErrors int
+}
+
+func (s *fakeStats) LogLines(o serverlog.Outcome, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lines == nil {
+		s.lines = map[serverlog.Outcome]int{}
+	}
+	s.lines[o] += n
+}
+
+func (s *fakeStats) LogFiles(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.files = n
+}
+
+func (s *fakeStats) LogLagBytes(n int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lag = n
+	s.lagCalls++
+}
+
+func (s *fakeStats) LogReadError() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readErrors++
+}
+
+func (s *fakeStats) Lines() map[serverlog.Outcome]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[serverlog.Outcome]int{}
+	for k, v := range s.lines {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *fakeStats) Files() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.files
+}
+
+func (s *fakeStats) Lag() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lag
+}
+
+// Polls is the number of polls that reached their end.
+func (s *fakeStats) Polls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lagCalls
+}
+
+func (s *fakeStats) ReadErrors() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readErrors
+}
+
+// fakeSink keeps the bodies of the records it accepts.
+type fakeSink struct {
+	mu     sync.Mutex // guards the fields below
+	bodies []string
+	refuse bool
+	panics bool
+	calls  int
+}
+
+func (s *fakeSink) accept(rec serverlog.Record) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.panics {
+		panic("sink failed")
+	}
+	if s.refuse {
+		return false
+	}
+	s.bodies = append(s.bodies, rec.Record.Body().AsString())
+	return true
+}
+
+func (s *fakeSink) Sent() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string{}, s.bodies...)
+}
+
+func (s *fakeSink) Calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func (s *fakeSink) set(refuse, panics bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refuse, s.panics = refuse, panics
+}
+
+// syncBuffer is a bytes.Buffer safe for concurrent use.
+type syncBuffer struct {
+	mu  sync.Mutex // guards buf
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// harness is a reader on a temporary directory, with a fake sink and fake stats.
+type harness struct {
+	dir   string
+	stats *fakeStats
+	sink  *fakeSink
+	logs  *syncBuffer
+	ctx   context.Context
+	r     *serverlog.Reader
+}
+
+// newHarness builds a reader of <tmp>/log with the default logs settings changed by mod.
+func newHarness(mod func(*settings.Logs)) *harness {
+	h := &harness{
+		dir:   filepath.Join(GinkgoT().TempDir(), "log"),
+		stats: &fakeStats{},
+		sink:  &fakeSink{},
+		logs:  &syncBuffer{},
+	}
+	Expect(os.Mkdir(h.dir, 0o700)).To(Succeed())
+	l := settings.DefaultLogs()
+	l.Directory = h.dir
+	l.PollInterval = 100 * time.Millisecond
+	if mod != nil {
+		mod(&l)
+	}
+	rules, err := serverlog.NewRules(l)
+	Expect(err).NotTo(HaveOccurred())
+	h.r = serverlog.NewReader(l, rules, h.sink.accept, h.stats)
+	h.ctx = logctx.Into(context.Background(),
+		slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	return h
+}
+
+func (h *harness) poll() { h.r.Poll(h.ctx) }
+
+func (h *harness) path(name string) string { return filepath.Join(h.dir, name) }
+
+// write appends raw text to the named file.
+func (h *harness) write(name, text string) {
+	f, err := os.OpenFile(h.path(name), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	Expect(err).NotTo(HaveOccurred())
+	_, err = f.WriteString(text)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(f.Close()).To(Succeed())
+}
+
+// add appends one entry line per message to the named file.
+func (h *harness) add(name string, messages ...string) {
+	var b strings.Builder
+	for _, m := range messages {
+		b.WriteString(entry(m))
+	}
+	h.write(name, b.String())
+}
+
+// age sets the named file's modification time to d before now.
+func (h *harness) age(name string, d time.Duration) {
+	t := time.Now().Add(-d)
+	Expect(os.Chtimes(h.path(name), t, t)).To(Succeed())
+}
+
+// entry returns the line of an entry with message m.
+func entry(m string) string { return `{"message":"` + m + `"}` + "\n" }
+
+// sized returns the message whose entry line is n bytes long, newline excluded.
+func sized(n int) string { return strings.Repeat("x", n-len(`{"message":""}`)) }
+
+// countingFile counts the bytes read from a file.
+type countingFile struct {
+	*os.File
+	mu *sync.Mutex
+	n  *int
+}
+
+func (f countingFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.File.ReadAt(p, off)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	*f.n += n
+	return n, err
+}
+
+// blockingFile is a file whose reads block until release closes.
+type blockingFile struct {
+	*os.File
+	entered chan<- struct{}
+	release <-chan struct{}
+}
+
+func (f blockingFile) ReadAt([]byte, int64) (int, error) {
+	f.entered <- struct{}{}
+	<-f.release
+	return 0, os.ErrClosed
+}
+
+// openFDs returns the fstat of each descriptor the process holds.
+func openFDs() []syscall.Stat_t {
+	dir := "/proc/self/fd"
+	if runtime.GOOS == "darwin" {
+		dir = "/dev/fd"
+	}
+	entries, err := os.ReadDir(dir)
+	Expect(err).NotTo(HaveOccurred())
+	var out []syscall.Stat_t
+	for _, e := range entries {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		var st syscall.Stat_t
+		if syscall.Fstat(fd, &st) == nil { // the listing's own descriptor is closed by now
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+var _ = Describe("Reader", func() {
+	It("starts at the end", func() {
+		h := newHarness(nil)
+		h.add("a.json", "old")
+		h.poll()
+		Expect(h.sink.Sent()).To(BeEmpty())
+		h.add("a.json", "new")
+		h.poll()
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"new"}))
+	})
+
+	It("new file from 0", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("a.json", "one", "two")
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"one", "two"}))
+	})
+
+	It("oldest first", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("a.json", "a1", "a2")
+		h.add("b.json", "b1", "b2")
+		h.age("a.json", time.Hour)
+		h.age("b.json", 2*time.Hour)
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"b1", "b2", "a1", "a2"}))
+	})
+
+	It("rename keeps position", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("a.json", "one")
+		h.poll()
+		Expect(os.Rename(h.path("a.json"), h.path("b.json"))).To(Succeed())
+		h.add("b.json", "two")
+		h.poll()
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"one", "two"}))
+	})
+
+	It("truncation", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("a.json", "one", "two")
+		h.poll()
+		Expect(os.Truncate(h.path("a.json"), 0)).To(Succeed())
+		h.add("a.json", "three")
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"one", "two", "three"}))
+	})
+
+	It("maxFiles", func() {
+		h := newHarness(func(l *settings.Logs) { l.Limits.MaxFiles = 2 })
+		h.poll()
+		for i, name := range []string{"x.json", "y.json", "z.json"} {
+			h.add(name, name)
+			h.age(name, time.Duration(3-i)*time.Hour)
+		}
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"y.json", "z.json"}))
+		Expect(h.stats.Files()).To(Equal(2))
+	})
+
+	It("partial line", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.write("a.json", `{"message":"a"`)
+		h.poll()
+		Expect(h.sink.Sent()).To(BeEmpty())
+		h.write("a.json", "}\n")
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"a"}))
+	})
+
+	It("too large", func() {
+		h := newHarness(func(l *settings.Logs) { l.Limits.MaxLineBytes = 1024 })
+		h.poll()
+		h.add("a.json", sized(1025), "next", sized(1024))
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"next", sized(1024)}))
+		Expect(h.stats.Lines()).To(HaveKeyWithValue(serverlog.OutcomeTooLarge, 1))
+	})
+
+	It("maxBytesPerPoll", func() {
+		h := newHarness(func(l *settings.Logs) {
+			l.Limits.MaxLineBytes = 1024
+			l.Limits.MaxBytesPerPoll = 64 << 10
+		})
+		var mu sync.Mutex
+		read := 0
+		h.r.SetOpen(func(root *os.Root, name string) (serverlog.File, error) {
+			f, err := root.OpenFile(name, os.O_RDONLY, 0)
+			if err != nil {
+				return nil, err
+			}
+			return countingFile{File: f, mu: &mu, n: &read}, nil
+		})
+		h.poll()
+		var want []string
+		var b strings.Builder
+		for i := range 2048 { // 2048 lines of 100 bytes: 200 KiB
+			m := fmt.Sprintf("%04d%s", i, sized(99)[4:])
+			want = append(want, m)
+			b.WriteString(entry(m))
+		}
+		Expect(b.Len()).To(Equal(200 << 10))
+		h.write("a.json", b.String())
+		for range 4 {
+			mu.Lock()
+			read = 0
+			mu.Unlock()
+			h.poll()
+			mu.Lock()
+			Expect(read).To(BeNumerically("<=", 64<<10))
+			mu.Unlock()
+		}
+		Expect(h.sink.Sent()).To(Equal(want))
+	})
+
+	It("full queue pauses", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("a.json", "one", "two", "three")
+		h.sink.set(true, false)
+		h.poll()
+		Expect(h.sink.Calls()).To(Equal(1))
+		Expect(h.stats.Lines()).To(BeEmpty())
+		info, err := os.Stat(h.path("a.json"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(h.stats.Lag()).To(Equal(info.Size()))
+		h.sink.set(false, false)
+		h.poll()
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"one", "two", "three"}))
+		Expect(h.stats.Lag()).To(BeZero())
+	})
+
+	It("missing directory", func() {
+		h := newHarness(nil)
+		Expect(os.Remove(h.dir)).To(Succeed())
+		for range 3 {
+			h.poll()
+		}
+		Expect(strings.Count(h.logs.String(), "level=WARN")).To(Equal(1))
+		Expect(h.stats.ReadErrors()).To(Equal(3))
+		Expect(os.Mkdir(h.dir, 0o700)).To(Succeed())
+		h.add("a.json", "one")
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"one"}))
+	})
+
+	It("FIFO", func() {
+		h := newHarness(nil)
+		h.poll()
+		Expect(syscall.Mkfifo(h.path("p.json"), 0o600)).To(Succeed())
+		h.add("a.json", "one")
+		done := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(done)
+			h.poll()
+		}()
+		Eventually(done).WithTimeout(time.Second).Should(BeClosed())
+		Expect(h.sink.Sent()).To(Equal([]string{"one"}))
+	})
+
+	It("outside root", func() {
+		h := newHarness(nil)
+		outside := filepath.Join(filepath.Dir(h.dir), "x.json")
+		h.poll()
+		Expect(os.WriteFile(outside, []byte(entry("outside")), 0o600)).To(Succeed())
+		Expect(os.Symlink("../x.json", h.path("link.json"))).To(Succeed())
+		h.poll()
+		Expect(os.WriteFile(outside, []byte(entry("outside")+entry("more")), 0o600)).To(Succeed())
+		h.poll()
+		Expect(h.sink.Sent()).To(BeEmpty())
+	})
+
+	It("no descriptor held", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("a.json", "a")
+		h.add("b.json", "b")
+		var files []syscall.Stat_t
+		for _, name := range []string{"a.json", "b.json"} {
+			var st syscall.Stat_t
+			Expect(syscall.Stat(h.path(name), &st)).To(Succeed())
+			files = append(files, st)
+		}
+		held := func() bool {
+			for _, fd := range openFDs() {
+				for _, st := range files {
+					if fd.Dev == st.Dev && fd.Ino == st.Ino {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"a", "b"}))
+		Expect(held()).To(BeFalse())
+		h.add("a.json", "a2")
+		h.poll()
+		Expect(held()).To(BeFalse())
+		Expect(os.Remove(h.path("a.json"))).To(Succeed())
+		Expect(os.Remove(h.path("b.json"))).To(Succeed())
+		h.poll()
+		Expect(held()).To(BeFalse())
+	})
+
+	It("no entry in logs", func() {
+		h := newHarness(func(l *settings.Logs) { l.Limits.MaxLineBytes = 1024 })
+		h.poll()
+		h.write("a.json", `{"message":"SECRET-xyz" x}`+"\n")
+		h.add("a.json", "SECRET-xyz"+sized(1100))
+		h.add("b.json", "b")
+		Expect(os.Chmod(h.path("b.json"), 0)).To(Succeed())
+		h.poll()
+		Expect(h.stats.Lines()).To(Equal(map[serverlog.Outcome]int{
+			serverlog.OutcomeInvalid: 1, serverlog.OutcomeTooLarge: 1,
+		}))
+		Expect(h.logs.String()).To(ContainSubstring("b.json"))
+		Expect(h.logs.String()).NotTo(ContainSubstring("SECRET-xyz"))
+	})
+
+	It("panic recovered", func() {
+		safe.Reset()
+		h := newHarness(nil)
+		ctx, cancel := context.WithCancel(h.ctx)
+		done := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(done)
+			h.r.Run(ctx)
+		}()
+		DeferCleanup(func() {
+			cancel()
+			Eventually(done).Should(BeClosed())
+		})
+		Eventually(h.stats.Polls).Should(BeNumerically(">=", 1))
+		h.sink.set(false, true)
+		h.add("a.json", "one")
+		Eventually(h.sink.Calls).Should(BeNumerically(">=", 3))
+		h.sink.set(false, false)
+		Eventually(h.sink.Sent).Should(Equal([]string{"one"}))
+		Expect(strings.Count(h.logs.String(), "recovered from a panic")).To(Equal(1))
+	})
+
+	It("line outcomes", func() {
+		h := newHarness(func(l *settings.Logs) {
+			l.Limits.MaxLineBytes = 1024
+			l.Exclude = []settings.LogRule{{ApplicationNames: []string{"skip"}}}
+		})
+		h.poll()
+		filtered := `{"message":"f","application_name":"skip"}` + "\n"
+		h.add("a.json", "q1", "q2")
+		h.write("a.json", filtered+"nope\n"+filtered)
+		h.add("a.json", sized(2000), "q3")
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"q1", "q2", "q3"}))
+		Expect(h.stats.Lines()).To(Equal(map[serverlog.Outcome]int{
+			serverlog.OutcomeQueued: 3, serverlog.OutcomeFiltered: 2,
+			serverlog.OutcomeInvalid: 1, serverlog.OutcomeTooLarge: 1,
+		}))
+	})
+
+	It("pattern", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("postgresql.log", "log")
+		h.add("a.json", "json")
+		h.poll()
+		Expect(h.sink.Sent()).To(Equal([]string{"json"}))
+	})
+
+	It("removed file forgotten", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("a.json", "one")
+		h.add("b.json", "b")
+		h.poll()
+		Expect(h.stats.Files()).To(Equal(2))
+		Expect(os.Remove(h.path("a.json"))).To(Succeed())
+		h.poll()
+		Expect(h.stats.Files()).To(Equal(1))
+		h.add("a.json", "again")
+		h.poll()
+		Expect(h.stats.Files()).To(Equal(2))
+		Expect(h.sink.Sent()).To(ContainElement("again"))
+	})
+
+	It("stop while blocked", func() {
+		h := newHarness(nil)
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		DeferCleanup(func() { close(release) })
+		h.r.SetOpen(func(root *os.Root, name string) (serverlog.File, error) {
+			f, err := root.OpenFile(name, os.O_RDONLY, 0)
+			if err != nil {
+				return nil, err
+			}
+			return blockingFile{File: f, entered: entered, release: release}, nil
+		})
+		ctx, cancel := context.WithCancel(h.ctx)
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(done)
+			h.r.Run(ctx)
+		}()
+		Eventually(h.stats.Polls).Should(BeNumerically(">=", 1))
+		h.add("a.json", "one")
+		Eventually(entered).Should(Receive())
+		start := time.Now()
+		cancel()
+		Eventually(done).WithTimeout(3 * time.Second).Should(BeClosed())
+		Expect(time.Since(start)).To(BeNumerically("<=", 2*time.Second+100*time.Millisecond))
+	})
+})
