@@ -10,6 +10,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/gabrosys/pgotlp/internal/serverlog"
 	"github.com/gabrosys/pgotlp/settings"
 	"github.com/gabrosys/pgotlp/test/fixture"
 )
@@ -705,6 +706,16 @@ var _ = Describe("logs validation", func() {
 		for _, c := range logsCases {
 			Expect(err).To(MatchError(ContainSubstring(c.key+": ")), c.name)
 		}
+	})
+
+	It("accepts as minSeverity the levels the selection ranks, in its order", func() {
+		s := withLogs()
+		for _, sev := range serverlog.Severities {
+			s.Logs.Include = []settings.LogRule{{MinSeverity: sev}}
+			Expect(s.Validate()).To(Succeed(), sev)
+		}
+		s.Logs.Include = []settings.LogRule{{MinSeverity: "DEBUG1"}}
+		Expect(s.Validate()).To(MatchError(ContainSubstring("must be one of " + strings.Join(serverlog.Severities, ", ") + `, got "DEBUG1"`)))
 	})
 
 	It("never echoes the user info of a rejected logs endpoint", func() {
