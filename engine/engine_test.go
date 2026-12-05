@@ -1092,6 +1092,34 @@ var _ = Describe("The server log", func() {
 		h.advance(sent(h.srv, "a"))
 	})
 
+	It("logs added again wait for a stuck read", func() {
+		dir := GinkgoT().TempDir()
+		file := filepath.Join(dir, "pg-1.json")
+		opens, release, restore := engine.HangLogReads()
+		DeferCleanup(restore)
+		DeferCleanup(release)
+		h, builds := startLogs(dir, nil, 0, nil, runOptions{})
+
+		appendEntry(file, "LOG", "a")
+		h.advance(func() bool { return opens() == 1 })
+		h.cfg.set(func() { h.cfg.doc = fastSettings(h.srv.URL) })
+		h.change()
+		h.advance(func() bool { return h.logged(`msg="configuration applied"`) == 2 })
+		h.cfg.set(func() { h.cfg.doc = logsSettings(h.srv.URL, h.srv.URL, dir) })
+		h.change()
+		h.advance(func() bool { return builds()[3] == 2 && h.logged(`msg="configuration applied"`) == 3 })
+		Consistently(func() int {
+			h.clk.Step(100 * time.Millisecond)
+			return opens()
+		}).WithTimeout(500 * time.Millisecond).Should(Equal(1))
+
+		release()
+		h.advance(func() bool { return opens() > 1 })
+		appendEntry(file, "LOG", "b")
+		h.advance(sent(h.srv, "b"))
+		Expect(logBodies(h.srv)).To(Equal([]string{"b"}))
+	})
+
 	It("log record over maxQueuedBytes", func() {
 		dir := GinkgoT().TempDir()
 		file := filepath.Join(dir, "pg-1.json")

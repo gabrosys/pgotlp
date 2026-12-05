@@ -55,8 +55,8 @@ const (
 	dirKey = ""
 )
 
-// file is the part of *os.File the reader uses.
-type file interface {
+// File is the part of *os.File the reader uses.
+type File interface {
 	io.ReaderAt
 	Stat() (os.FileInfo, error)
 	Close() error
@@ -71,7 +71,7 @@ type Reader struct {
 	sink     func(Record) Outcome
 	stats    Stats
 	rules    atomic.Pointer[Rules]
-	open     func(root *os.Root, name string) (file, error)
+	open     func(root *os.Root, name string) (File, error)
 	buf      *bufio.Reader       // used by one poll at a time
 	failing  latch.Latch[string] // read failures logged and not recovered: dirKey or a file name
 
@@ -113,13 +113,16 @@ func NewReader(l settings.Logs, rules *Rules, sink func(Record) Outcome, stats S
 }
 
 // openFile opens name in root without blocking on a FIFO.
-func openFile(root *os.Root, name string) (file, error) {
+func openFile(root *os.Root, name string) (File, error) {
 	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
 	return f, nil
 }
+
+// SetOpen replaces the way r opens a file in the directory. Call it before r.Run.
+func (r *Reader) SetOpen(open func(root *os.Root, name string) (File, error)) { r.open = open }
 
 // SetRules makes rules apply from the next line read.
 func (r *Reader) SetRules(rules *Rules) { r.rules.Store(rules) }

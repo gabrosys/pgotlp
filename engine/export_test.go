@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -729,4 +730,39 @@ func CountLogBuilds() (count func() []int, restore func()) {
 		newLogsExporter, newLogPipeline, newLogLoop, newLogReader = prevExp, prevPipe, prevLoop, prevReader
 	}
 	return count, restore
+}
+
+// HangLogReads makes the files that server log readers built from now on open hang in each read until release
+// is called. It returns the count of files opened, release, and the function that restores the constructor.
+func HangLogReads() (opens func() int, release, restore func()) {
+	prev := newLogReader
+	var n atomic.Int32
+	ch := make(chan struct{})
+	newLogReader = func(l settings.Logs, rules *serverlog.Rules, sink func(serverlog.Record) serverlog.Outcome, stats serverlog.Stats) *serverlog.Reader {
+		r := prev(l, rules, sink, stats)
+		r.SetOpen(func(root *os.Root, name string) (serverlog.File, error) {
+			n.Add(1)
+			f, err := root.Open(name)
+			if err != nil {
+				return nil, fmt.Errorf("open: %w", err)
+			}
+			return hangingFile{File: f, release: ch}, nil
+		})
+		return r
+	}
+	opens = func() int { return int(n.Load()) }
+	release = sync.OnceFunc(func() { close(ch) })
+	restore = func() { newLogReader = prev }
+	return opens, release, restore
+}
+
+// hangingFile is a file whose reads hang until release is closed.
+type hangingFile struct {
+	*os.File
+	release <-chan struct{}
+}
+
+func (f hangingFile) ReadAt(p []byte, off int64) (int, error) {
+	<-f.release
+	return f.File.ReadAt(p, off)
 }
