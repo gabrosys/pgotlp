@@ -13,6 +13,7 @@ Tests come first for every behaviour. They use Ginkgo and Gomega, except the fuz
 - snapshot and start-time logic;
 - settings parsing and validation, including a missing `postgres.user` and the metric name with and without `metricPrefix`;
 - reload, through an in-memory `engine.Config` with no file and no watch backend: a metric and an event reach `test/otlptest`, and a change through its `Watch` callback reloads;
+- the server log reader on a temporary directory: positions at start and for new files, rename, truncation, removal, the newest `maxFiles`, partial lines, each cap, a full queue that pauses reading, each selection rule key, `include` and `exclude` together, redaction, `dropFields`, the severity and attribute mapping, and invalid UTF-8;
 - `Options.Logger` nil and non-nil; `Options.Resource` on every metric and event, rebuilt in place when its attributes change and left alone when they don't; `Options.Extra` exported in the same batch as the query samples, capped by `maxSeriesTotal`, and recovered when it panics.
 
 The queries parser is also fuzzed (`queries/fuzz_test.go`).
@@ -28,6 +29,7 @@ Build tag `integration`, run by `make test-integration`. `test/pgtest` starts th
 - `application_name` `pgotlp` on every engine session in `pg_stat_activity`;
 - event queries: the window bounds on a first and a later run, a failed run that keeps `lower`, the overlap set that skips a re-read row, each row and byte cap, each drop reason and the type of every body value of [events.md](events.md#the-record);
 - the connection pool: a release closes the connection and returns once its backend has exited; a connection released mid-statement is closed and frees its slot; the pool stays within a role connection limit equal to `maxConnections` (`pg/pool_integration_test.go`);
+- the server log: `test/pgtest` starts PostgreSQL with `logging_collector=on`, `log_destination=jsonlog` and `log_directory` on a directory the test reads; an entry of each rule key reaches `test/otlptest`, and a rotation (`pg_rotate_logfile()`) loses no entry;
 - `example_test.go`: `engine.FileConfig` and `engine.Run` against `test/pgtest` and `test/otlptest`, until one metric is received.
 
 ## CI

@@ -12,8 +12,9 @@
 | `planner` | public | Reads the server facts (`Facts`) and turns definitions, settings and facts into jobs |
 | `pg` | public | The connection pool, the session and transaction settings, and the read-only transaction |
 | `executor` | public | `New`, `Run`, `RunEvent`: runs one query or event query on one connection under the caps, as the engine does |
-| `export` | public | The OTLP exporters, the export loops and the event queue |
+| `export` | public | The OTLP exporters, the export loops, and the event and log queues |
 | `selfmetrics` | public | The self-metric catalogue and its registration |
+| `internal/serverlog` | internal | The server log reader: directory polling, file positions, parsing, selection rules, redaction and the conversion of entries into records ([logs.md](logs.md)) |
 | `safe` | public | `Call` and `Go`: panic recovery that logs each panicking site once to a `*slog.Logger` |
 | `internal/scheduler` | internal | Due times, jitter and skips |
 | `internal/producer` | internal | The metric producer: turns the snapshot and the `Extra` samples into metric data |
@@ -43,9 +44,11 @@ PostgreSQL <── pg pool (read-only tx) <── executor (one job per query an
    producer (+ Options.Extra samples, self-metrics)        event export loop
                            v                                     v
                    metric export loop ── OTLP ──> collector <── OTLP
+                                                     ^
+logs.directory ── serverlog reader ── log queue ── log export loop
 ```
 
-One control goroutine owns the configuration, the plan, the facts rounds and the export loops. The scheduler runs jobs on their own goroutines, at most `postgres.maxConnections` at once through the pool.
+One control goroutine owns the configuration, the plan, the facts rounds, the server log reader and the export loops. The reader runs on a goroutine of its own and touches no PostgreSQL connection. The scheduler runs jobs on their own goroutines, at most `postgres.maxConnections` at once through the pool.
 
 ## The `engine.Config` seam
 
@@ -65,7 +68,7 @@ type Config interface {
 |---|---|
 | `Name` | Labels the settings in logs and in the `source` attribute of the self-metrics |
 | `Settings` | Reads and validates the settings. The bytes identify what they came from and enter the reload digest, also when they don't parse. An error that wraps `engine.ErrNoConfiguration` means there is nothing to run; one that wraps `engine.ErrNotReady` means an input is not available yet |
-| `ReadFile` | Reads a file the settings name: a queries file, an event queries file, the password file, the headers file or a TLS file. It returns an error that wraps `fs.ErrNotExist` when the file is missing, and one that wraps `sources.ErrDenied` when the store refuses the read |
+| `ReadFile` | Reads a file the settings name: a queries file, an event queries file, the password file, the headers file or a TLS file. The server log directory is not read through it: the engine opens `logs.directory` itself ([logs.md](logs.md#reading)). It returns an error that wraps `fs.ErrNotExist` when the file is missing, and one that wraps `sources.ErrDenied` when the store refuses the read |
 | `Watch` | Calls `notify` once it is watching, then after each change to the settings or to the files `files()` lists. It returns nil only when `ctx` ends. If it returns early or panics, the engine logs the error and starts it again 5 s later |
 | `Sensitive` | Reports whether a named file holds secret data. A sensitive source's parse errors give line numbers and quote none of its content, and a query from it that fails with a PostgreSQL error is logged with its SQLSTATE only ([configuration.md](configuration.md#sources)) |
 
@@ -91,7 +94,7 @@ type Options struct {
 |---|---|
 | `Config` | Where the settings and the files they name are read. Required: `Run` returns an error when it is nil |
 | `Logger` | Where the engine logs. Nil discards every record. The engine passes it to the packages it calls through the context |
-| `Resource` | Returns the OpenTelemetry resource of every exported metric and event. No setting adds attributes to it. The engine calls it at start and at every reload; a caller whose attributes change calls `notify` from its `Config.Watch`. When the attribute set differs from the one in force, the engine rebuilds the exporters in place ([configuration.md](configuration.md#hot-reload)). Nil, or a nil result, means an empty resource |
+| `Resource` | Returns the OpenTelemetry resource of every exported metric, event and server log record. No setting adds attributes to it. The engine calls it at start and at every reload; a caller whose attributes change calls `notify` from its `Config.Watch`. When the attribute set differs from the one in force, the engine rebuilds the exporters in place ([configuration.md](configuration.md#hot-reload)). Nil, or a nil result, means an empty resource |
 | `Rand` | Seeds the jitter of the scheduler and the export loops. Nil means a random seed |
 | `Extra` | Samples the caller computes from the newest facts round, exported with each collection. A counter or histogram sample exports its `Start` as its start time ([engine.md](engine.md#the-extra-hook)). Nil means none |
 | `Queries` | Queries in the queries format, loaded before the queries files under the source name `builtin` (`sources.BuiltinSource`). A file can replace one by its key ([configuration.md](configuration.md#sources)) |
@@ -138,6 +141,6 @@ The exporters use their own HTTP client and gRPC connection, built from the sett
 
 The SDK's OTLP exporters still read the `OTEL_EXPORTER_OTLP_*` variables when they are built, and the settings replace what they read. They log a malformed headers value, the value included, to stderr through the OTel global logger.
 
-The event records' LoggerProvider adds the attributes of `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME` that `Options.Resource` does not set, because `sdk/log` merges `resource.Environment()` into any resource it is given. Metrics carry `Options.Resource` alone.
+The LoggerProvider of the event and server log records adds the attributes of `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME` that `Options.Resource` does not set, because `sdk/log` merges `resource.Environment()` into any resource it is given. Metrics carry `Options.Resource` alone.
 
 `export.ClearEnv` unsets every `OTEL_*` variable in the process. The engine doesn't call it; the host decides whether to.
