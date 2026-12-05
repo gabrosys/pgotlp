@@ -1,0 +1,50 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended', 'helpers:pinGitHubActionDigests'],
+  // Go module updates commit as fix(deps), so release-please cuts a release.
+  semanticCommits: 'enabled',
+  postUpdateOptions: ['gomodTidy'],
+  customManagers: [
+    {
+      // Tool versions under a "# renovate:" comment.
+      customType: 'regex',
+      managerFilePatterns: ['/(^|/)Makefile$/'],
+      matchStrings: [
+        '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n[A-Z0-9_]+ [?:]= (?<currentValue>\\S+)',
+      ],
+    },
+    {
+      // Images pinned by tag and digest.
+      customType: 'regex',
+      managerFilePatterns: ['/(^|/)Makefile$/'],
+      matchStrings: [
+        '[A-Z0-9_]+_IMAGE := (?<depName>[^:\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})',
+      ],
+      datasourceTemplate: 'docker',
+    },
+  ],
+  packageRules: [
+    {
+      // Propose updates to the go directive.
+      matchManagers: ['gomod'],
+      matchDepNames: ['go'],
+      matchDepTypes: ['golang'],
+      rangeStrategy: 'bump',
+    },
+    {
+      groupName: 'go',
+      matchDepNames: ['go', 'golang'],
+    },
+    {
+      // actionlint v1.7.12 rejects the ubuntu-26.04 runner label.
+      matchDatasources: ['github-runners'],
+      enabled: false,
+    },
+    {
+      // The PostgreSQL images follow the majors the project targets.
+      matchPackageNames: ['postgres'],
+      matchUpdateTypes: ['major'],
+      enabled: false,
+    },
+  ],
+}

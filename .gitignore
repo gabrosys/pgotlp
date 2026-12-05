@@ -1,0 +1,25 @@
+/bin/
+
+*.test
+*.out
+*.coverprofile
+coverage.*
+go.work
+go.work.sum
+.env
+
+.idea/
+.vscode/
+*.swp
+*~
+
+.DS_Store
+Thumbs.db
+
+# Working notes, not part of the project
+/.draft/
+
+# Claude Code local settings
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
