@@ -10,8 +10,8 @@ const mask = "xxxxx"
 // keyword is the word redaction looks for, in any case.
 const keyword = "password"
 
-// redact replaces the string literal after the keyword PASSWORD and the value of password= in a connection
-// string with mask. It returns s itself when nothing matches, and runs in time linear in len(s).
+// redact replaces the string literal after the keyword PASSWORD and its comments, and the value of password= in a
+// connection string, with mask. It returns s itself when nothing matches, and runs in time linear in len(s).
 func redact(s string) string {
 	var b strings.Builder
 	done := 0 // s[:done] is in b
@@ -29,10 +29,11 @@ func redact(s string) string {
 			start = skipSpace(s, j+1)
 			end = connValueEnd(s, start)
 		} else {
-			start = j
+			start = skipComments(s, j)
 			end = literalEnd(s, start)
 		}
 		if end == start {
+			i = start - 1 // a keyword in the comments skipped is not looked at again: the scan stays linear
 			continue
 		}
 		b.WriteString(s[done:start])
@@ -47,8 +48,8 @@ func redact(s string) string {
 	return b.String()
 }
 
-// literalEnd returns the end of the SQL string literal at s[i:]: '...', E'...' or a dollar-quoted string. It
-// returns len(s) for an unterminated literal, and i when none starts at i.
+// literalEnd returns the end of the SQL string literal at s[i:]: '...', E'...', U&'...' or a dollar-quoted
+// string. It returns len(s) for an unterminated literal, and i when none starts at i.
 func literalEnd(s string, i int) int {
 	if i >= len(s) {
 		return i
@@ -58,6 +59,8 @@ func literalEnd(s string, i int) int {
 		return quotedEnd(s, i+1, false)
 	case (c == 'E' || c == 'e') && i+1 < len(s) && s[i+1] == '\'':
 		return quotedEnd(s, i+2, true)
+	case (c == 'U' || c == 'u') && strings.HasPrefix(s[i+1:], "&'"):
+		return quotedEnd(s, i+3, false)
 	case c == '$':
 		tagEnd := i + 1
 		for tagEnd < len(s) && isIdent(s[tagEnd]) && (tagEnd > i+1 || !isDigit(s[tagEnd])) {
@@ -93,25 +96,70 @@ func quotedEnd(s string, i int, backslash bool) int {
 	return len(s)
 }
 
-// connValueEnd returns the end of the connection string value at s[i:]: '...' with backslash escapes, or the
-// bytes up to whitespace.
+// connValueEnd returns the end of the connection string value at s[i:]: '...' with backslash escapes, the same
+// with doubled quotes when the connection string is itself an SQL literal, or the bytes up to whitespace or a quote.
 func connValueEnd(s string, i int) int {
-	if i < len(s) && s[i] == '\'' {
-		for j := i + 1; j < len(s); j++ {
-			switch s[j] {
-			case '\\':
-				j++
-			case '\'':
-				return j + 1
+	quote := ""
+	switch {
+	case strings.HasPrefix(s[i:], "''") && i+2 < len(s) && !isSpace(s[i+2]):
+		quote = "''"
+	case strings.HasPrefix(s[i:], "'"):
+		quote = "'"
+	}
+	for j := i + len(quote); j < len(s); j++ {
+		switch {
+		case s[j] == '\\':
+			j++
+			if quote != "'" && strings.HasPrefix(s[j:], "''") {
+				j++ // a quote doubled in an SQL literal
 			}
+		case quote != "" && strings.HasPrefix(s[j:], quote):
+			return j + len(quote)
+		case quote == "" && (isSpace(s[j]) || s[j] == '\''):
+			return j
 		}
-		return len(s)
 	}
-	j := i
-	for j < len(s) && !isSpace(s[j]) {
-		j++
+	return len(s)
+}
+
+// skipComments returns the index after the whitespace and SQL comments at s[i:].
+func skipComments(s string, i int) int {
+	for {
+		i = skipSpace(s, i)
+		switch {
+		case strings.HasPrefix(s[i:], "--"):
+			k := strings.IndexByte(s[i:], '\n')
+			if k < 0 {
+				return len(s)
+			}
+			i += k + 1
+		case strings.HasPrefix(s[i:], "/*"):
+			i = blockEnd(s, i+2)
+		default:
+			return i
+		}
 	}
-	return j
+}
+
+// blockEnd returns the index after the */ that closes the block comment whose text starts at s[i:], or len(s);
+// block comments nest.
+func blockEnd(s string, i int) int {
+	for depth := 1; i < len(s); {
+		switch {
+		case strings.HasPrefix(s[i:], "*/"):
+			depth--
+			i += 2
+			if depth == 0 {
+				return i
+			}
+		case strings.HasPrefix(s[i:], "/*"):
+			depth++
+			i += 2
+		default:
+			i++
+		}
+	}
+	return len(s)
 }
 
 func skipSpace(s string, i int) int {

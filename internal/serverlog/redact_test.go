@@ -1,6 +1,7 @@
 package serverlog_test
 
 import (
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -25,7 +26,30 @@ var _ = Describe("Redaction", func() {
 		{`password authentication failed for user "u"`, `password authentication failed for user "u"`},
 		{`ALTER ROLE r PASSWORD NULL`, `ALTER ROLE r PASSWORD NULL`},
 		{`mypassword 'x'`, `mypassword 'x'`},
+		{`ALTER ROLE r PASSWORD U&'s3cret'`, `ALTER ROLE r PASSWORD xxxxx`},
+		{`ALTER ROLE r PASSWORD u&'a''b' LOGIN`, `ALTER ROLE r PASSWORD xxxxx LOGIN`},
+		{`ALTER ROLE r PASSWORD /* c */ 's3cret'`, `ALTER ROLE r PASSWORD /* c */ xxxxx`},
+		{`ALTER ROLE r PASSWORD /* a /* b */ c */ 's3cret'`, `ALTER ROLE r PASSWORD /* a /* b */ c */ xxxxx`},
+		{"ALTER ROLE r PASSWORD -- c\n 's3cret'", "ALTER ROLE r PASSWORD -- c\n xxxxx"},
+		{`ALTER ROLE r PASSWORD /* c */ password 's3cret'`, `ALTER ROLE r PASSWORD /* c */ password xxxxx`},
+		{
+			`CREATE SUBSCRIPTION s CONNECTION 'dbname=d password=''my secret''' PUBLICATION p`,
+			`CREATE SUBSCRIPTION s CONNECTION 'dbname=d password=xxxxx' PUBLICATION p`,
+		},
+		{`SELECT dblink_connect('host=h password=pw')`, `SELECT dblink_connect('host=h password=xxxxx')`},
+		{`SELECT dblink_connect('password=p\''q host=h')`, `SELECT dblink_connect('password=xxxxx host=h')`},
+		{`password='' host=h`, `password=xxxxx host=h`},
 	}
+
+	It("runs in linear time", func() {
+		for _, unit := range []string{"password\n-- ", "password /* ", "password = '", "password=''x"} {
+			in := strings.Repeat(unit, (1<<20)/len(unit))
+			start := time.Now()
+			_, err := serverlog.NewRecord(serverlog.Entry{"message": in}, time.Unix(0, 0))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(time.Since(start)).To(BeNumerically("<", time.Second), unit)
+		}
+	})
 
 	// Each case in every field the spec names, and in a field that becomes postgresql.<key>.
 	fields := map[string]string{
