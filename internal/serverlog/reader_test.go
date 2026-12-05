@@ -565,6 +565,32 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"one"}))
 	})
 
+	It("FIFO swapped in after the listing", func() {
+		h := newHarness(nil)
+		h.poll()
+		h.add("a.json", "one")
+		fifo := h.path("a.json")
+		h.r.SetOpen(func(root *os.Root, name string) (serverlog.File, error) {
+			Expect(os.Remove(fifo)).To(Succeed())
+			Expect(syscall.Mkfifo(fifo, 0o600)).To(Succeed())
+			return serverlog.OpenFile(root, name)
+		})
+		DeferCleanup(func() {
+			// Unblocks an open that waits for a writer.
+			if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				Expect(f.Close()).To(Succeed())
+			}
+		})
+		done := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(done)
+			h.poll()
+		}()
+		Eventually(done).WithTimeout(time.Second).Should(BeClosed())
+		Expect(h.sink.Calls()).To(BeZero())
+	})
+
 	It("outside root", func() {
 		h := newHarness(nil)
 		outside := filepath.Join(filepath.Dir(h.dir), "x.json")
