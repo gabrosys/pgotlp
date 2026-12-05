@@ -320,7 +320,11 @@ type stuckFile struct {
 
 func (f stuckFile) ReadAt(p []byte, off int64) (int, error) {
 	n := f.s.waiting.Add(1)
-	for m := f.s.most.Load(); n > m && !f.s.most.CompareAndSwap(m, n); m = f.s.most.Load() {
+	for {
+		m := f.s.most.Load()
+		if n <= m || f.s.most.CompareAndSwap(m, n) {
+			break
+		}
 	}
 	<-f.s.ch
 	f.s.waiting.Add(-1)
@@ -577,7 +581,7 @@ var _ = Describe("Reader", func() {
 		})
 		DeferCleanup(func() {
 			// Unblocks an open that waits for a writer.
-			if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			if f, err := os.OpenFile(filepath.Clean(fifo), os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 				Expect(f.Close()).To(Succeed())
 			}
 		})
