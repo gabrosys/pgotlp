@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -569,5 +570,231 @@ var _ = Describe("events validation", func() {
 		} {
 			Expect(err).To(MatchError(ContainSubstring(path)))
 		}
+	})
+})
+
+// withLogs returns minimal.yaml with a valid logs block.
+func withLogs() settings.Settings {
+	GinkgoHelper()
+	s := mustLoad("minimal.yaml")
+	l := settings.DefaultLogs()
+	l.Directory, l.Endpoint = "/var/log/pg", "http://collector:4318/v1/logs"
+	s.Logs = &l
+	Expect(s.Validate()).To(Succeed())
+	return s
+}
+
+// excludeRule returns logs.exclude[i], growing the list with valid rules.
+func excludeRule(l *settings.Logs, i int) *settings.LogRule {
+	for len(l.Exclude) <= i {
+		l.Exclude = append(l.Exclude, settings.LogRule{MinSeverity: "ERROR"})
+	}
+	return &l.Exclude[i]
+}
+
+// dropField returns logs.dropFields[i], growing the list with valid keys.
+func dropField(l *settings.Logs, i int) *string {
+	for len(l.DropFields) <= i {
+		l.DropFields = append(l.DropFields, "pid")
+	}
+	return &l.DropFields[i]
+}
+
+// entries returns n distinct path.Match patterns.
+func entries(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("v%d", i)
+	}
+	return out
+}
+
+type logsCase struct {
+	name   string
+	mutate func(*settings.Logs)
+	key    string
+}
+
+var logsCases = []logsCase{
+	{"missing directory", func(l *settings.Logs) { l.Directory = "" }, "logs.directory"},
+	{"missing endpoint", func(l *settings.Logs) { l.Endpoint = "" }, "logs.endpoint"},
+	{"files [", func(l *settings.Logs) { l.Files = "[" }, "logs.files"},
+	{"pollInterval 99ms", func(l *settings.Logs) { l.PollInterval = 99 * time.Millisecond }, "logs.pollInterval"},
+	{"pollInterval 61s", func(l *settings.Logs) { l.PollInterval = 61 * time.Second }, "logs.pollInterval"},
+	{"maxFiles 0", func(l *settings.Logs) { l.Limits.MaxFiles = 0 }, "logs.limits.maxFiles"},
+	{"maxFiles 65", func(l *settings.Logs) { l.Limits.MaxFiles = 65 }, "logs.limits.maxFiles"},
+	{"maxLineBytes 1023", func(l *settings.Logs) { l.Limits.MaxLineBytes = 1023 }, "logs.limits.maxLineBytes"},
+	{"maxLineBytes 1048577", func(l *settings.Logs) { l.Limits.MaxLineBytes = 1048577 }, "logs.limits.maxLineBytes"},
+	{"maxBytesPerPoll below maxLineBytes", func(l *settings.Logs) {
+		l.Limits.MaxBytesPerPoll = l.Limits.MaxLineBytes - 1
+	}, "logs.limits.maxBytesPerPoll"},
+	{"maxBytesPerPoll 16777217", func(l *settings.Logs) { l.Limits.MaxBytesPerPoll = 16777217 }, "logs.limits.maxBytesPerPoll"},
+	{"maxQueuedBytes 65535", func(l *settings.Logs) { l.Limits.MaxQueuedBytes = 65535 }, "logs.limits.maxQueuedBytes"},
+	{"maxQueuedBytes 67108865", func(l *settings.Logs) { l.Limits.MaxQueuedBytes = 67108865 }, "logs.limits.maxQueuedBytes"},
+	{"maxRecordsPerRequest 0", func(l *settings.Logs) { l.MaxRecordsPerRequest = 0 }, "logs.maxRecordsPerRequest"},
+	{"maxRecordsPerRequest 10001", func(l *settings.Logs) { l.MaxRecordsPerRequest = 10001 }, "logs.maxRecordsPerRequest"},
+	{"exportInterval 999ms", func(l *settings.Logs) { l.ExportInterval = 999 * time.Millisecond }, "logs.exportInterval"},
+	{"33 include rules", func(l *settings.Logs) {
+		l.Include = make([]settings.LogRule, 33)
+		for i := range l.Include {
+			l.Include[i].MinSeverity = "LOG"
+		}
+	}, "logs.include"},
+	{"an empty rule", func(l *settings.Logs) { *excludeRule(l, 0) = settings.LogRule{} }, "logs.exclude[0]"},
+	{"a rule list of 0 entries", func(l *settings.Logs) {
+		*excludeRule(l, 1) = settings.LogRule{Databases: []string{}}
+	}, "logs.exclude[1].databases"},
+	{"a rule list of 65 entries", func(l *settings.Logs) {
+		*excludeRule(l, 2) = settings.LogRule{Users: entries(65)}
+	}, "logs.exclude[2].users"},
+	{"pattern [", func(l *settings.Logs) {
+		*excludeRule(l, 3) = settings.LogRule{BackendTypes: []string{"["}}
+	}, "logs.exclude[3].backendTypes[0]"},
+	{"minSeverity DEBUG1", func(l *settings.Logs) {
+		*excludeRule(l, 4) = settings.LogRule{MinSeverity: "DEBUG1"}
+	}, "logs.exclude[4].minSeverity"},
+	{"sqlstate 2", func(l *settings.Logs) {
+		*excludeRule(l, 5) = settings.LogRule{Sqlstates: []string{"2"}}
+	}, "logs.exclude[5].sqlstates[0]"},
+	{"sqlstate 280", func(l *settings.Logs) {
+		*excludeRule(l, 6) = settings.LogRule{Sqlstates: []string{"280"}}
+	}, "logs.exclude[6].sqlstates[0]"},
+	{"sqlstate 28p01", func(l *settings.Logs) {
+		*excludeRule(l, 7) = settings.LogRule{Sqlstates: []string{"28p01"}}
+	}, "logs.exclude[7].sqlstates[0]"},
+	{"message (", func(l *settings.Logs) {
+		*excludeRule(l, 8) = settings.LogRule{Message: "("}
+	}, "logs.exclude[8].message"},
+	{"a 1025-byte message", func(l *settings.Logs) {
+		*excludeRule(l, 9) = settings.LogRule{Message: strings.Repeat("a", 1025)}
+	}, "logs.exclude[9].message"},
+	{"dropFields message", func(l *settings.Logs) { *dropField(l, 0) = "message" }, "logs.dropFields[0]"},
+	{"dropFields Bad-Key", func(l *settings.Logs) { *dropField(l, 1) = "Bad-Key" }, "logs.dropFields[1]"},
+}
+
+var _ = Describe("logs validation", func() {
+	tableEntries := make([]TableEntry, 0, len(logsCases))
+	for _, c := range logsCases {
+		tableEntries = append(tableEntries, Entry(c.name, c.mutate, c.key))
+	}
+
+	DescribeTable("gives one error naming the key",
+		func(mutate func(*settings.Logs), key string) {
+			s := withLogs()
+
+			mutate(s.Logs)
+
+			err := s.Validate()
+			Expect(err).To(HaveOccurred())
+			joined, ok := err.(interface{ Unwrap() []error })
+			Expect(ok).To(BeTrue())
+			Expect(joined.Unwrap()).To(HaveLen(1))
+			Expect(err).To(MatchError(HavePrefix(key + ": ")))
+		},
+		tableEntries,
+	)
+
+	It("gives all errors in one Validate", func() {
+		s := withLogs()
+		for _, c := range logsCases {
+			c.mutate(s.Logs)
+		}
+
+		err := s.Validate()
+
+		for _, c := range logsCases {
+			Expect(err).To(MatchError(ContainSubstring(c.key+": ")), c.name)
+		}
+	})
+
+	It("never echoes the user info of a rejected logs endpoint", func() {
+		s := withLogs()
+		s.Logs.Endpoint = "https://user:secret@x/v1/logs"
+		Expect(s.Validate()).To(MatchError(ContainSubstring("logs.endpoint")))
+		Expect(s.Validate().Error()).NotTo(ContainSubstring("secret"))
+	})
+})
+
+var _ = Describe("logs valid bounds", func() {
+	It("validates each bound at its limit", func() {
+		s := withLogs()
+		l := s.Logs
+		rules := make([]settings.LogRule, 32)
+		for i := range rules {
+			rules[i].MinSeverity = "PANIC"
+		}
+		rules[0] = settings.LogRule{
+			MinSeverity:      "DEBUG",
+			BackendTypes:     entries(64),
+			Databases:        entries(64),
+			Users:            entries(64),
+			ApplicationNames: entries(64),
+			Sqlstates:        []string{"28", "28P01"},
+			Message:          strings.Repeat("a", 1024),
+		}
+		rules[1] = settings.LogRule{Databases: []string{"a"}}
+		l.Include, l.Exclude = rules, rules
+		l.DropFields = []string{"statement", strings.Repeat("a", 63)}
+
+		l.PollInterval, l.MaxRecordsPerRequest = 100*time.Millisecond, 1
+		l.Limits = settings.LogLimits{MaxFiles: 1, MaxLineBytes: 1024, MaxBytesPerPoll: 1024, MaxQueuedBytes: 65536}
+		Expect(s.Validate()).To(Succeed())
+
+		l.PollInterval, l.MaxRecordsPerRequest = time.Minute, 10000
+		l.Limits = settings.LogLimits{MaxFiles: 64, MaxLineBytes: 1048576, MaxBytesPerPoll: 1048576, MaxQueuedBytes: 67108864}
+		Expect(s.Validate()).To(Succeed())
+
+		l.Limits.MaxBytesPerPoll = 16777216
+		Expect(s.Validate()).To(Succeed())
+
+		for _, sev := range []string{"DEBUG", "INFO", "NOTICE", "WARNING", "ERROR", "LOG", "FATAL", "PANIC"} {
+			l.Include[0].MinSeverity = sev
+			Expect(s.Validate()).To(Succeed(), sev)
+		}
+	})
+})
+
+var _ = Describe("LogsExporter", func() {
+	It("takes the exporter's values where Logs leaves them empty and its own where set", func() {
+		s := withLogs()
+		s.Exporter.Endpoint = "https://x/v1/metrics"
+		s.Exporter.Protocol, s.Exporter.Compression = "grpc", "none"
+		s.Exporter.HeadersFile, s.Exporter.Timeout = "/etc/x/h", 2*time.Second
+		s.Exporter.TLS.CAFile = "/etc/x/ca"
+		s.Logs.Endpoint, s.Logs.ExportInterval = "https://x/v1/logs", 8*time.Second
+
+		Expect(s.LogsExporter()).To(Equal(settings.Exporter{
+			Protocol:    "grpc",
+			Endpoint:    "https://x/v1/logs",
+			TLS:         settings.TLS{CAFile: "/etc/x/ca", MinVersion: "1.2"},
+			HeadersFile: "/etc/x/h",
+			Compression: "none",
+			Interval:    8 * time.Second,
+			Timeout:     4 * time.Second, // DefaultExporterTimeout(8s), not exporter.timeout
+		}))
+
+		s.Logs.Protocol, s.Logs.Compression = "http/protobuf", "gzip"
+		s.Logs.HeadersFile, s.Logs.Timeout = "/etc/y/h", 3*time.Second
+
+		Expect(s.LogsExporter()).To(Equal(settings.Exporter{
+			Protocol:    "http/protobuf",
+			Endpoint:    "https://x/v1/logs",
+			TLS:         settings.TLS{CAFile: "/etc/x/ca", MinVersion: "1.2"},
+			HeadersFile: "/etc/y/h",
+			Compression: "gzip",
+			Interval:    8 * time.Second,
+			Timeout:     3 * time.Second,
+		}))
+	})
+
+	It("takes exporter.timeout when the file sets it and validates it against logs.exportInterval", func() {
+		data := "postgres: {host: db, user: monitor}\nexporter:\n  endpoint: http://x\n  timeout: %s\n" +
+			"logs: {directory: /d, endpoint: http://x/v1/logs, exportInterval: 8s}\n"
+		s, err := settings.Parse(fmt.Appendf(nil, data, "4s"), "/")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.LogsExporter().Timeout).To(Equal(4 * time.Second))
+
+		_, err = settings.Parse(fmt.Appendf(nil, data, "5s"), "/")
+		Expect(err).To(MatchError(ContainSubstring("exporter.timeout: for logs, must be above 0 and at most half of the export interval (4s), got 5s")))
 	})
 })

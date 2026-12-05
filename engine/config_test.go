@@ -15,6 +15,7 @@ import (
 	"maps"
 	"math/big"
 	mathrand "math/rand/v2"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -653,6 +654,25 @@ var _ = Describe("FileConfig", func() {
 	It("fails with fs.ErrNotExist when the settings file is missing", func() {
 		_, _, err := engine.FileConfig(filepath.Join(GinkgoT().TempDir(), "absent.yaml")).Settings()
 		Expect(err).To(MatchError(fs.ErrNotExist))
+	})
+
+	It("resolves logs.directory", func() {
+		dir := GinkgoT().TempDir()
+		write := func(logsDir string) string {
+			p := filepath.Join(dir, "settings.yaml")
+			data := "postgres: {host: db, user: monitor}\nexporter: {endpoint: http://c/v1/metrics}\n" +
+				"logs: {directory: " + logsDir + ", endpoint: http://c/v1/logs}\n"
+			Expect(os.WriteFile(p, []byte(data), 0o600)).To(Succeed())
+			return p
+		}
+
+		s, _, err := engine.FileConfig(write("logs")).Settings()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.Logs.Directory).To(Equal(filepath.Join(dir, "logs")))
+
+		s, _, err = engine.FileConfig(write("/var/log/pg")).Settings()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.Logs.Directory).To(Equal("/var/log/pg"))
 	})
 })
 

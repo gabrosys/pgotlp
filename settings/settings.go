@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -43,6 +44,7 @@ type Settings struct {
 	Sources         []string      `yaml:"sources"`
 	Exporter        Exporter      `yaml:"exporter"`
 	Events          *Events       `yaml:"events"` // nil: no event queries and no events exporter
+	Logs            *Logs         `yaml:"logs"`   // nil: no server log
 }
 
 // Postgres describes how to reach the instance.
@@ -117,14 +119,41 @@ type Events struct {
 // (Events). s.Events must not be nil.
 func (s Settings) EventsExporter() Exporter {
 	ev := s.Events
-	return Exporter{
-		Protocol:    cmp.Or(ev.Protocol, s.Exporter.Protocol),
+	return s.signalExporter(Exporter{
+		Protocol:    ev.Protocol,
 		Endpoint:    ev.Endpoint,
-		TLS:         s.Exporter.TLS,
-		HeadersFile: cmp.Or(ev.HeadersFile, s.Exporter.HeadersFile),
-		Compression: cmp.Or(ev.Compression, s.Exporter.Compression),
+		HeadersFile: ev.HeadersFile,
+		Compression: ev.Compression,
 		Interval:    ev.ExportInterval,
-		Timeout:     cmp.Or(ev.Timeout, DefaultExporterTimeout(ev.ExportInterval)),
+		Timeout:     ev.Timeout,
+	})
+}
+
+// LogsExporter returns the logs exporter's settings, built as EventsExporter builds the events exporter's
+// from s.Logs. s.Logs must not be nil.
+func (s Settings) LogsExporter() Exporter {
+	l := s.Logs
+	return s.signalExporter(Exporter{
+		Protocol:    l.Protocol,
+		Endpoint:    l.Endpoint,
+		HeadersFile: l.HeadersFile,
+		Compression: l.Compression,
+		Interval:    l.ExportInterval,
+		Timeout:     l.Timeout,
+	})
+}
+
+// signalExporter fills the empty connection settings of own from the metrics exporter, its TLS from it
+// and a zero timeout by DefaultExporterTimeout.
+func (s Settings) signalExporter(own Exporter) Exporter {
+	return Exporter{
+		Protocol:    cmp.Or(own.Protocol, s.Exporter.Protocol),
+		Endpoint:    own.Endpoint,
+		TLS:         s.Exporter.TLS,
+		HeadersFile: cmp.Or(own.HeadersFile, s.Exporter.HeadersFile),
+		Compression: cmp.Or(own.Compression, s.Exporter.Compression),
+		Interval:    own.Interval,
+		Timeout:     cmp.Or(own.Timeout, DefaultExporterTimeout(own.Interval)),
 	}
 }
 
@@ -135,6 +164,46 @@ type EventLimits struct {
 	MaxRecordBytes   int `yaml:"maxRecordBytes"`
 	MaxQueuedBytes   int `yaml:"maxQueuedBytes"`
 	MaxOverlapHashes int `yaml:"maxOverlapHashes"`
+}
+
+// Logs configures the reading of the server's jsonlog files and their export.
+type Logs struct {
+	Directory            string        `yaml:"directory"` // relative to the settings file's directory
+	Files                string        `yaml:"files"`     // path.Match pattern of the file names
+	PollInterval         time.Duration `yaml:"pollInterval"`
+	Include              []LogRule     `yaml:"include"` // empty: every entry
+	Exclude              []LogRule     `yaml:"exclude"`
+	DropFields           []string      `yaml:"dropFields"` // jsonlog keys left out of the records
+	Endpoint             string        `yaml:"endpoint"`   // full logs URL
+	ExportInterval       time.Duration `yaml:"exportInterval"`
+	MaxRecordsPerRequest int           `yaml:"maxRecordsPerRequest"`
+	Limits               LogLimits     `yaml:"limits"`
+
+	// The logs exporter's own connection settings, which a settings file can't set, with the meaning
+	// of the same fields of Events.
+	Protocol    string        `yaml:"-"`
+	Compression string        `yaml:"-"`
+	Timeout     time.Duration `yaml:"-"` // per attempt, at most ExportInterval/2
+	HeadersFile string        `yaml:"-"`
+}
+
+// LogRule selects server log entries: an entry matches when it matches every key the rule sets.
+type LogRule struct {
+	MinSeverity      string   `yaml:"minSeverity"`      // a level of logSeverities
+	BackendTypes     []string `yaml:"backendTypes"`     // path.Match patterns
+	Databases        []string `yaml:"databases"`        // path.Match patterns
+	Users            []string `yaml:"users"`            // path.Match patterns
+	ApplicationNames []string `yaml:"applicationNames"` // path.Match patterns
+	Sqlstates        []string `yaml:"sqlstates"`        // 5-character codes or 2-character classes
+	Message          string   `yaml:"message"`          // RE2
+}
+
+// LogLimits bounds the files, lines and bytes the server log reader holds.
+type LogLimits struct {
+	MaxFiles        int `yaml:"maxFiles"`
+	MaxLineBytes    int `yaml:"maxLineBytes"`
+	MaxBytesPerPoll int `yaml:"maxBytesPerPoll"`
+	MaxQueuedBytes  int `yaml:"maxQueuedBytes"`
 }
 
 // TLS configures the exporter connection.
@@ -168,6 +237,7 @@ func (s Settings) Validate() error {
 	errs = append(errs, s.validateExclude()...)
 	errs = append(errs, s.validateExporter()...)
 	errs = append(errs, s.validateEvents()...)
+	errs = append(errs, s.validateLogs()...)
 
 	return errors.Join(errs...)
 }
@@ -321,28 +391,156 @@ func (s Settings) validateEvents() []error {
 		errs = append(errs, fmt.Errorf("exporter.timeout: for events, %w, got %s", err, timeout))
 	}
 	l := e.Limits
-	for _, c := range []struct {
-		name      string
-		v, lo, hi int
-	}{
+	errs = append(errs, checkRanges("events.", []intRange{
 		{"maxRecordsPerRequest", e.MaxRecordsPerRequest, 1, 10000},
 		{"limits.maxRowsPerRun", l.MaxRowsPerRun, 1, 100000},
 		{"limits.maxBytesPerRun", l.MaxBytesPerRun, 64 << 10, 16 << 20},
 		{"limits.maxRecordBytes", l.MaxRecordBytes, 1 << 10, max(1<<10, l.MaxBytesPerRun)},
 		{"limits.maxQueuedBytes", l.MaxQueuedBytes, 64 << 10, 64 << 20},
 		{"limits.maxOverlapHashes", l.MaxOverlapHashes, 0, 1000000},
-	} {
+	})...)
+	errs = append(errs, s.checkSignalEndpoint("events.endpoint", e.Endpoint)...)
+	return errs
+}
+
+// intRange is a setting that must lie from lo to hi.
+type intRange struct {
+	name      string
+	v, lo, hi int
+}
+
+func checkRanges(prefix string, ranges []intRange) []error {
+	var errs []error
+	for _, c := range ranges {
 		if c.v < c.lo || c.v > c.hi {
-			errs = append(errs, fmt.Errorf("events.%s: must be from %d to %d, got %d", c.name, c.lo, c.hi, c.v))
+			errs = append(errs, fmt.Errorf("%s%s: must be from %d to %d, got %d", prefix, c.name, c.lo, c.hi, c.v))
 		}
 	}
-	switch err := CheckEndpoint(e.Endpoint); {
-	case e.Endpoint == "":
-		errs = append(errs, errors.New("events.endpoint: must not be empty"))
+	return errs
+}
+
+// checkSignalEndpoint checks the endpoint of the events or logs exporter, which shares the metrics exporter's TLS.
+func (s Settings) checkSignalEndpoint(key, endpoint string) []error {
+	switch err := CheckEndpoint(endpoint); {
+	case endpoint == "":
+		return []error{fmt.Errorf("%s: must not be empty", key)}
 	case err != nil:
-		errs = append(errs, fmt.Errorf("events.endpoint: %w, got %q", err, RedactEndpoint(e.Endpoint)))
-	case s.Exporter.tlsConfigured() && plaintext(e.Endpoint):
-		errs = append(errs, errors.New("events.endpoint: must be https:// when TLS is set"))
+		return []error{fmt.Errorf("%s: %w, got %q", key, err, RedactEndpoint(endpoint))}
+	case s.Exporter.tlsConfigured() && plaintext(endpoint):
+		return []error{fmt.Errorf("%s: must be https:// when TLS is set", key)}
+	}
+	return nil
+}
+
+const (
+	minPollInterval = 100 * time.Millisecond
+	maxPollInterval = time.Minute
+	maxLogRules     = 32
+	maxRuleEntries  = 64
+	maxMessageBytes = 1024
+	minLineBytes    = 1 << 10
+	maxLineBytes    = 1 << 20
+)
+
+// logSeverities are the error_severity values minSeverity accepts, in the order of log_min_messages.
+var logSeverities = []string{"DEBUG", "INFO", "NOTICE", "WARNING", "ERROR", "LOG", "FATAL", "PANIC"}
+
+var (
+	sqlstatePattern  = regexp.MustCompile(`^[0-9A-Z]{2}([0-9A-Z]{3})?$`)
+	dropFieldPattern = regexp.MustCompile(`^[a-z_]{1,63}$`)
+)
+
+func (s Settings) validateLogs() []error {
+	l := s.Logs
+	if l == nil {
+		return nil
+	}
+	var errs []error
+	if l.Directory == "" {
+		errs = append(errs, errors.New("logs.directory: must not be empty"))
+	}
+	if _, err := path.Match(l.Files, ""); err != nil {
+		errs = append(errs, fmt.Errorf("logs.files: invalid pattern %q: %w", l.Files, err))
+	}
+	if l.PollInterval < minPollInterval || l.PollInterval > maxPollInterval {
+		errs = append(errs, fmt.Errorf("logs.pollInterval: must be from %s to %s, got %s", minPollInterval, maxPollInterval, l.PollInterval))
+	}
+	if l.ExportInterval < minInterval {
+		errs = append(errs, fmt.Errorf("logs.exportInterval: must be at least %s, got %s", minInterval, l.ExportInterval))
+	}
+	timeout := s.LogsExporter().Timeout
+	if err := CheckExporterTimeout(timeout, l.ExportInterval); err != nil {
+		errs = append(errs, fmt.Errorf("exporter.timeout: for logs, %w, got %s", err, timeout))
+	}
+	lim := l.Limits
+	errs = append(errs, checkRanges("logs.", []intRange{
+		{"maxRecordsPerRequest", l.MaxRecordsPerRequest, 1, 10000},
+		{"limits.maxFiles", lim.MaxFiles, 1, 64},
+		{"limits.maxLineBytes", lim.MaxLineBytes, minLineBytes, maxLineBytes},
+		// An out-of-range maxLineBytes is reported once, not again here.
+		{"limits.maxBytesPerPoll", lim.MaxBytesPerPoll, min(max(lim.MaxLineBytes, minLineBytes), maxLineBytes), 16 << 20},
+		{"limits.maxQueuedBytes", lim.MaxQueuedBytes, 64 << 10, 64 << 20},
+	})...)
+	errs = append(errs, checkLogRules("logs.include", l.Include)...)
+	errs = append(errs, checkLogRules("logs.exclude", l.Exclude)...)
+	for i, f := range l.DropFields {
+		if !dropFieldPattern.MatchString(f) || f == "message" {
+			errs = append(errs, fmt.Errorf("logs.dropFields[%d]: must match %s and not be message, got %q", i, dropFieldPattern, f))
+		}
+	}
+	errs = append(errs, s.checkSignalEndpoint("logs.endpoint", l.Endpoint)...)
+	return errs
+}
+
+func checkLogRules(field string, rules []LogRule) []error {
+	if len(rules) > maxLogRules {
+		return []error{fmt.Errorf("%s: must list at most %d rules, got %d", field, maxLogRules, len(rules))}
+	}
+	var errs []error
+	for i, r := range rules {
+		key := fmt.Sprintf("%s[%d]", field, i)
+		lists := []struct {
+			name     string
+			v        []string
+			patterns bool
+		}{
+			{"backendTypes", r.BackendTypes, true},
+			{"databases", r.Databases, true},
+			{"users", r.Users, true},
+			{"applicationNames", r.ApplicationNames, true},
+			{"sqlstates", r.Sqlstates, false},
+		}
+		set := r.MinSeverity != "" || r.Message != ""
+		for _, list := range lists {
+			if list.v == nil {
+				continue
+			}
+			set = true
+			name := key + "." + list.name
+			if len(list.v) < 1 || len(list.v) > maxRuleEntries {
+				errs = append(errs, fmt.Errorf("%s: must list from 1 to %d entries, got %d", name, maxRuleEntries, len(list.v)))
+			}
+			if list.patterns {
+				errs = append(errs, checkPatterns(name, list.v)...)
+				continue
+			}
+			for j, code := range list.v {
+				if !sqlstatePattern.MatchString(code) {
+					errs = append(errs, fmt.Errorf("%s[%d]: must be 2 or 5 characters of 0-9A-Z, got %q", name, j, code))
+				}
+			}
+		}
+		if !set {
+			errs = append(errs, fmt.Errorf("%s: must set at least one key", key))
+		}
+		if r.MinSeverity != "" && !slices.Contains(logSeverities, r.MinSeverity) {
+			errs = append(errs, fmt.Errorf("%s.minSeverity: must be one of %s, got %q", key, strings.Join(logSeverities, ", "), r.MinSeverity))
+		}
+		if len(r.Message) > maxMessageBytes {
+			errs = append(errs, fmt.Errorf("%s.message: must be at most %d bytes, got %d", key, maxMessageBytes, len(r.Message)))
+		} else if _, err := regexp.Compile(r.Message); err != nil {
+			errs = append(errs, fmt.Errorf("%s.message: %w", key, err))
+		}
 	}
 	return errs
 }

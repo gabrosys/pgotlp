@@ -83,3 +83,35 @@ var _ = DescribeTable("DefaultExporterTimeout",
 	Entry("10s", 10*time.Second, 5*time.Second),
 	Entry("1s", time.Second, 500*time.Millisecond),
 )
+
+var _ = Describe("Parse of a logs block", func() {
+	It("logs defaults", func() {
+		s, err := settings.Parse([]byte("postgres: {host: db, user: monitor}\nexporter:\n  endpoint: https://c/v1/metrics\n"+
+			"logs: {directory: d, endpoint: https://c/v1/logs}\n"), "/etc/x")
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(s.Logs).To(Equal(&settings.Logs{
+			Directory:            "/etc/x/d",
+			Files:                "*.json",
+			PollInterval:         time.Second,
+			Endpoint:             "https://c/v1/logs",
+			ExportInterval:       10 * time.Second,
+			MaxRecordsPerRequest: 1000,
+			Limits: settings.LogLimits{
+				MaxFiles:        8,
+				MaxLineBytes:    65536,
+				MaxBytesPerPoll: 1048576,
+				MaxQueuedBytes:  4194304,
+			},
+		}))
+		Expect(s.Logs.Include).To(BeEmpty())
+		Expect(s.Logs.Exclude).To(BeEmpty())
+		Expect(s.Logs.DropFields).To(BeEmpty())
+	})
+
+	It("has no logs without a logs block", func() {
+		s, err := settings.Parse([]byte("postgres: {host: db, user: monitor}\nexporter:\n  endpoint: https://c/v1/metrics\n"), "/etc/x")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.Logs).To(BeNil())
+	})
+})

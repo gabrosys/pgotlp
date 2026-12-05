@@ -22,6 +22,7 @@ type presence struct {
 		Timeout *time.Duration `yaml:"timeout"`
 	} `yaml:"exporter"`
 	Events *struct{} `yaml:"events"`
+	Logs   *struct{} `yaml:"logs"`
 }
 
 // Defaults returns the settings Parse starts from; the host, the user, the endpoint and the exporter timeout are not
@@ -72,6 +73,23 @@ func DefaultEvents() Events {
 	}
 }
 
+// DefaultLogs returns the logs settings a logs block starts from; the directory, the endpoint and the
+// exporter's connection settings are not defaulted here.
+func DefaultLogs() Logs {
+	return Logs{
+		Files:                "*.json",
+		PollInterval:         time.Second,
+		ExportInterval:       10 * time.Second,
+		MaxRecordsPerRequest: 1000,
+		Limits: LogLimits{
+			MaxFiles:        8,
+			MaxLineBytes:    64 << 10,
+			MaxBytesPerPoll: 1 << 20,
+			MaxQueuedBytes:  4 << 20,
+		},
+	}
+}
+
 // DefaultExporterTimeout is the exporter timeout when none is set: the lower of 10s and half the interval.
 func DefaultExporterTimeout(interval time.Duration) time.Duration {
 	return min(10*time.Second, interval/2)
@@ -95,6 +113,10 @@ func Parse(data []byte, dir string) (Settings, error) {
 			events := DefaultEvents()
 			s.Events = &events
 		}
+		if seen.Logs != nil {
+			logs := DefaultLogs()
+			s.Logs = &logs
+		}
 		if err := doc.Load(&s, yaml.WithKnownFields()); err != nil {
 			return Settings{}, fmt.Errorf("parse settings: %w", err)
 		}
@@ -104,6 +126,9 @@ func Parse(data []byte, dir string) (Settings, error) {
 	}
 	if s.Events != nil && seen.Exporter.Timeout != nil {
 		s.Events.Timeout = s.Exporter.Timeout
+	}
+	if s.Logs != nil && seen.Exporter.Timeout != nil {
+		s.Logs.Timeout = s.Exporter.Timeout
 	}
 	for i := range s.Groups {
 		if i < len(seen.Groups) && seen.Groups[i].Interval == nil {
@@ -154,6 +179,9 @@ func (s *Settings) resolvePaths(dir string) {
 		for i := range s.Events.Sources {
 			s.Events.Sources[i] = resolve(dir, s.Events.Sources[i])
 		}
+	}
+	if s.Logs != nil {
+		s.Logs.Directory = resolve(dir, s.Logs.Directory)
 	}
 }
 
