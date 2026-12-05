@@ -54,6 +54,10 @@ lint: $(GOLANGCI_LINT) ## Check go.mod is tidy, run linters and the vulnerabilit
 	docker run --rm -v "$(CURDIR):/mnt:ro" -w /mnt $(SHELLCHECK_IMAGE) hack/*.sh
 	$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) -tags integration ./...
 
+.PHONY: generate
+generate: ## Regenerate docs/self-metrics.md
+	@mkdir -p $(BIN) docs && $(GO) run ./selfmetrics/gen > $(BIN)/self-metrics.md && mv $(BIN)/self-metrics.md docs/self-metrics.md
+
 .PHONY: fmt
 fmt: $(GOLANGCI_LINT) ## Format the code
 	$(GOLANGCI_LINT) fmt

@@ -1,0 +1,8 @@
+postgres:
+  host: db
+  user: monitor
+exporter:
+  endpoint: http://collector:4318/v1/metrics
+events:
+  sources: [events/audit.yaml]
+  endpoint: http://collector:4318/v1/logs

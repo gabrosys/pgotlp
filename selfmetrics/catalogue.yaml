@@ -1,0 +1,134 @@
+- component: engine
+  name: pgotlp_query_runs_total
+  instrument: counter
+  unit: "{run}"
+  description: Query runs by outcome (ok, error, timeout, skipped, capped, denied).
+  attributes: [query, database, outcome]
+- component: engine
+  name: pgotlp_query_last_duration_seconds
+  instrument: gauge
+  unit: s
+  description: Duration of the last run of a query.
+  attributes: [query, database]
+- component: engine
+  name: pgotlp_query_last_success_timestamp_seconds
+  instrument: gauge
+  unit: s
+  description: Unix time of the last run of a query with outcome ok, zero rows included.
+  attributes: [query, database]
+- component: engine
+  name: pgotlp_query_interval_seconds
+  instrument: gauge
+  unit: s
+  description: Effective run interval of a query.
+  attributes: [query]
+- component: engine
+  name: pgotlp_query_capped_series
+  instrument: gauge
+  unit: "{series}"
+  description: Series a capped query would have produced in its last run.
+  attributes: [query, database]
+- component: engine
+  name: pgotlp_query_dropped_series_total
+  instrument: counter
+  unit: "{series}"
+  description: Series dropped from a query, by reason (conversion, label, label_too_long, duplicate, series_total). Samples of the Extra hook count under query "extra".
+  attributes: [query, database, reason]
+- component: engine
+  name: pgotlp_series
+  instrument: gauge
+  unit: "{series}"
+  description: Series currently held in the snapshot for export. Samples of the Extra hook are not counted, though they count against limits.maxSeriesTotal.
+- component: engine
+  name: pgotlp_config_loads_total
+  instrument: counter
+  unit: "{load}"
+  description: Configuration loads by source and outcome (ok, error, denied).
+  attributes: [source, outcome]
+- component: engine
+  name: pgotlp_config_duplicate_queries_total
+  instrument: counter
+  unit: "{query}"
+  description: Duplicate query names found while loading a source.
+  attributes: [source]
+- component: engine
+  name: pgotlp_config_info
+  instrument: gauge
+  unit: ""
+  description: Always 1; the active configuration generation and hash are attributes.
+  attributes: [generation, hash]
+- component: engine
+  name: pgotlp_check
+  instrument: gauge
+  unit: ""
+  description: 1 if a live check holds, 0 otherwise, from the last facts round that reached PostgreSQL (pg_monitor, read_only, track_io_timing, track_wal_io_timing, track_functions, superuser). read_only checks the engine's transactions, so it is 1 while they run read-only (transaction_read_only=on). superuser is 1 while the session role is a superuser; the engine then runs no query.
+  attributes: [check]
+- component: engine
+  name: pgotlp_event_runs_total
+  instrument: counter
+  unit: "{run}"
+  description: Event query runs by outcome (ok, error, timeout, skipped, capped, denied).
+  attributes: [query, database, outcome]
+- component: engine
+  name: pgotlp_event_last_success_timestamp_seconds
+  instrument: gauge
+  unit: s
+  description: Unix time of the last run of an event query with outcome ok.
+  attributes: [query, database]
+- component: engine
+  name: pgotlp_event_records_total
+  instrument: counter
+  unit: "{record}"
+  description: Event records put in the queue.
+  attributes: [query, database]
+- component: engine
+  name: pgotlp_event_records_dropped_total
+  instrument: counter
+  unit: "{record}"
+  description: Event rows and records dropped, by reason (outside_window, conversion, duplicate, too_large, queue_full, export).
+  attributes: [query, database, reason]
+- component: engine
+  name: pgotlp_event_queue_bytes
+  instrument: gauge
+  unit: By
+  description: Event records waiting for export, as the sum of their sizes (each body's JSON length plus the memory the record holds beyond it) and of the queue's unused slots.
+- component: engine
+  name: pgotlp_event_overlap_unkept_total
+  instrument: counter
+  unit: "{row}"
+  description: Overlap rows of an event query whose hashes were not kept because the overlap sets were full.
+  attributes: [query, database]
+- component: engine
+  name: otel.sdk.exporter.log.exported
+  instrument: counter
+  unit: "{log_record}"
+  description: Event records an export request sent; rejected records count as failed with error.type=rejected. error.type is set only on failure.
+  attributes: [error.type, otel.component.type, otel.component.name, server.address, server.port]
+- component: engine
+  name: pgotlp_last_event_export_success_timestamp_seconds
+  instrument: gauge
+  unit: s
+  description: Unix time of the last events export request with at least one record the backend accepted.
+- component: export
+  name: pgotlp_exports_total
+  instrument: counter
+  unit: "{export}"
+  description: Export requests by outcome (ok, error, skipped). A tick split into several requests counts each one, a partially rejected request is ok, a failed collection counts one error, and each skipped tick counts one skipped.
+  attributes: [outcome]
+- component: export
+  name: pgotlp_last_export_success_timestamp_seconds
+  instrument: gauge
+  unit: s
+  description: Unix time of the last export request with at least one point the backend accepted.
+- component: export
+  name: otel.sdk.exporter.metric_data_point.exported
+  instrument: counter
+  unit: "{data_point}"
+  description: Data points an export request sent; rejected points count as failed with error.type=rejected. error.type is set only on failure.
+  attributes: [error.type, otel.component.type, otel.component.name, server.address, server.port]
+- component: export
+  name: otel.sdk.exporter.operation.duration
+  instrument: histogram
+  unit: s
+  description: Duration of an export request after the last retry, in a single bucket. error.type is set only on failure, http.response.status_code only for HTTP.
+  attributes: [error.type, http.response.status_code, otel.component.type, otel.component.name, server.address, server.port]

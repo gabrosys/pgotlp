@@ -1,0 +1,45 @@
+# Testing and CI
+
+Tests come first for every behaviour. They use Ginkgo and Gomega, except the fuzz test of the queries parser. A Makefile drives them: `make build test test-integration lint`.
+
+## Unit tests
+
+`make test` runs them with the race detector. They cover:
+
+- source loading: the caller's queries load first, as `builtin`, and a file key replaces one (`sources/sources_test.go`);
+- the queries parser and validation, with golden files of reference queries files and table-driven parser cases (`queries/testdata`);
+- conversions and histograms;
+- the scheduler and the pool's reconnect backoff under `testing/synctest`. The export and engine suites block on network I/O, which a synctest bubble does not treat as idle, so they replace `internal/clock` with a fake one. The public API has no clock;
+- snapshot and start-time logic;
+- settings parsing and validation, including a missing `postgres.user` and the metric name with and without `metricPrefix`;
+- reload, through an in-memory `engine.Config` with no file and no watch backend: a metric and an event reach `test/otlptest`, and a change through its `Watch` callback reloads;
+- `Options.Logger` nil and non-nil; `Options.Resource` on every metric and event, rebuilt in place when its attributes change and left alone when they don't; `Options.Extra` exported in the same batch as the query samples, capped by `maxSeriesTotal`, and recovered when it panics.
+
+The queries parser is also fuzzed (`queries/fuzz_test.go`).
+
+## Integration tests
+
+Build tag `integration`, run by `make test-integration`. `test/pgtest` starts the official `postgres` image in a container through testcontainers-go, as the `postgres` OS user with a data directory that user owns. `PG_MAJOR=18` (the default) picks 18.7 and `PG_MAJOR=19` picks 19.0, each pinned by digest (`Makefile`). Specs that depend on the server version read it from the server. Integration tests keep the real clock. They cover:
+
+- reference queries under a `pg_monitor`-only role;
+- statement and lock timeouts, the row and series caps, and read-only transactions;
+- type conversions;
+- the facts round and the live checks, and the superuser refusal;
+- `application_name` `pgotlp` on every engine session in `pg_stat_activity`;
+- event queries: the window bounds on a first and a later run, a failed run that keeps `lower`, the overlap set that skips a re-read row, each row and byte cap, each drop reason and the type of every body value of [events.md](events.md#the-record);
+- the connection pool: a release closes the connection and returns once its backend has exited; a connection released mid-statement is closed and frees its slot; the pool stays within a role connection limit equal to `maxConnections` (`pg/pool_integration_test.go`);
+- `example_test.go`: `engine.FileConfig` and `engine.Run` against `test/pgtest` and `test/otlptest`, until one metric is received.
+
+## CI
+
+GitHub Actions, with every action pinned by SHA and a `# vX.Y.Z` comment naming its release (`.github/workflows/ci.yml`):
+
+- test: `make build test-integration` on PostgreSQL 18 and 19;
+- lint: `go mod tidy -diff`, `golangci-lint config verify` and golangci-lint v2, actionlint, shellcheck on `hack/*.sh`, and `govulncheck` with the `integration` tag; then `git status --porcelain` must be empty;
+- the generate check: `make generate` leaves no diff in `docs/self-metrics.md`.
+
+Every workflow starts from `permissions: {}` and grants each job only what it needs. Every job has a timeout. Checkout never persists credentials.
+
+## Releases
+
+A release workflow runs on pushes to `main` (`.github/workflows/release.yml`). release-please keeps a release PR with the next semantic version, derived from Conventional Commits, and the changelog. Merging it tags `vX.Y.Z` and creates the GitHub Release. While the version is 0.x, an incompatible change bumps the minor version. It is the only workflow with write permissions.

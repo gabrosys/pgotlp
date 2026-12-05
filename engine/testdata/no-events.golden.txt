@@ -1,0 +1,22 @@
+go.config.gogc sum {}
+go.goroutine.count sum {}
+go.memory.allocated sum {}
+go.memory.allocations sum {}
+go.memory.gc.goal sum {}
+go.memory.used sum {go.memory.type}
+go.processor.limit sum {}
+otel.sdk.exporter.metric_data_point.exported sum {otel.component.name,otel.component.type,server.address,server.port}
+otel.sdk.exporter.operation.duration histogram {http.response.status_code,otel.component.name,otel.component.type,server.address,server.port}
+pgotlp_config_duplicate_queries_total sum {source}
+pgotlp_config_info gauge {generation,hash}
+pgotlp_config_loads_total sum {outcome,source}
+pgotlp_exports_total sum {outcome}
+pgotlp_last_export_success_timestamp_seconds gauge {}
+pgotlp_query_interval_seconds gauge {query}
+pgotlp_query_last_duration_seconds gauge {database,query}
+pgotlp_query_runs_total sum {database,outcome,query}
+pgotlp_series gauge {}
+resource {service.name}
+scope github.com/gabrosys/pgotlp
+scope go.opentelemetry.io/contrib/instrumentation/runtime
+up gauge {instance}

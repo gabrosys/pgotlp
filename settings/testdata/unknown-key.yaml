@@ -1,0 +1,6 @@
+postgres:
+  host: db
+  user: monitor
+exporter:
+  endpoint: http://collector:4318
+  retries: 3

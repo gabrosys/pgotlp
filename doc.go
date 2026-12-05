@@ -1,2 +1,2 @@
-// Package pgotlp runs SQL queries against PostgreSQL and exports the results as OpenTelemetry metrics, events and logs over OTLP.
+// Package pgotlp runs SQL queries against PostgreSQL and exports the results as OpenTelemetry metrics and events over OTLP.
 package pgotlp

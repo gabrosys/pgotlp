@@ -1,0 +1,143 @@
+# Architecture
+
+## Packages
+
+| Package | Visibility | Role |
+|---|---|---|
+| `engine` | public | `Run`, `Options`, `Config`, `FileConfig`: the control loop that watches the configuration, plans, schedules, records results and runs the export loops. `Definitions`, `EventDefinitions`, `FactsTimeout` and `PostgresConfig` give a caller the definitions, the facts round bound and the connection settings the engine uses |
+| `settings` | public | Schema, defaults, parsing and validation of the settings |
+| `sources` | public | Loads queries files in order, keeps each file's last good version, parses event queries, and watches directories for `FileConfig` |
+| `queries` | public | Parses the queries format and turns each query into a `Definition`; converts rows into `Sample`s |
+| `events` | public | Event runs: the window state, the overlap sets and the conversion of rows into records |
+| `planner` | public | Reads the server facts (`Facts`) and turns definitions, settings and facts into jobs |
+| `pg` | public | The connection pool, the session and transaction settings, and the read-only transaction |
+| `executor` | public | `New`, `Run`, `RunEvent`: runs one query or event query on one connection under the caps, as the engine does |
+| `export` | public | The OTLP exporters, the export loops and the event queue |
+| `selfmetrics` | public | The self-metric catalogue and its registration |
+| `safe` | public | `Call` and `Go`: panic recovery that logs each panicking site once to a `*slog.Logger` |
+| `internal/scheduler` | internal | Due times, jitter and skips |
+| `internal/producer` | internal | The metric producer: turns the snapshot and the `Extra` samples into metric data |
+| `internal/snapshot` | internal | The last good result of every query and database, and counter start times |
+| `internal/latch` | internal | Log-once-until-recovered state |
+| `internal/logctx` | internal | Carries the `*slog.Logger` in a context; none means discard |
+| `internal/clock` | internal | The time source of the engine, the producer, the scheduler, the executor, the `pg` pool and the export loops, which their tests replace |
+| `internal/version` | internal | The module version from the build information |
+| `internal/bubble` | internal | Runs Ginkgo spec bodies in a `testing/synctest` bubble |
+| `internal/logtest` | internal | Records log lines for tests |
+
+The test helpers `test/pgtest` (a PostgreSQL server in a container), `test/otlptest` (an in-process OTLP receiver) and `test/fixture` (test files and golden files read through an `os.Root`) serve the tests of every package ([testing.md](testing.md)).
+
+## Data flow
+
+```
+engine.Config ── Settings, ReadFile, Watch ──> engine (control loop)
+                                                 │ reload: settings + queries files -> definitions
+                                                 │ facts round (planner) -> plan -> scheduler
+                                                 v
+PostgreSQL <── pg pool (read-only tx) <── executor (one job per query and database)
+                                                 │
+                     metric results ─────────────┼──────── event records
+                           v                     │               v
+                     snapshot                    │         event queue
+                           v                     │               v
+   producer (+ Options.Extra samples, self-metrics)        event export loop
+                           v                                     v
+                   metric export loop ── OTLP ──> collector <── OTLP
+```
+
+One control goroutine owns the configuration, the plan, the facts rounds and the export loops. The scheduler runs jobs on their own goroutines, at most `postgres.maxConnections` at once through the pool.
+
+## The `engine.Config` seam
+
+The engine reads every input through `engine.Config` (`engine/config.go`). Metrics and events read their settings and the files those settings name through it, whatever stores them.
+
+```go
+type Config interface {
+	Name() string
+	Settings() (settings.Settings, []byte, error)
+	ReadFile(name string) ([]byte, error)
+	Watch(ctx context.Context, files func() []string, notify func()) error
+	Sensitive(name string) bool
+}
+```
+
+| Method | Contract |
+|---|---|
+| `Name` | Labels the settings in logs and in the `source` attribute of the self-metrics |
+| `Settings` | Reads and validates the settings. The bytes identify what they came from and enter the reload digest, also when they don't parse. An error that wraps `engine.ErrNoConfiguration` means there is nothing to run; one that wraps `engine.ErrNotReady` means an input is not available yet |
+| `ReadFile` | Reads a file the settings name: a queries file, an event queries file, the password file, the headers file or a TLS file. It returns an error that wraps `fs.ErrNotExist` when the file is missing, and one that wraps `sources.ErrDenied` when the store refuses the read |
+| `Watch` | Calls `notify` once it is watching, then after each change to the settings or to the files `files()` lists. It returns nil only when `ctx` ends. If it returns early or panics, the engine logs the error and starts it again 5 s later |
+| `Sensitive` | Reports whether a named file holds secret data. A sensitive source's parse errors give line numbers and quote none of its content, and a query from it that fails with a PostgreSQL error is logged with its SQLSTATE only ([configuration.md](configuration.md#sources)) |
+
+File names are opaque to the engine: they are whatever the settings list, and the `Config` decides what each name means. No method or type names a storage kind.
+
+`engine.FileConfig(path)` is the implementation for a YAML settings file on disk: it parses the file strictly, resolves relative paths against the file's directory, reads the other files from disk, watches their directories, and reports no file as sensitive ([configuration.md](configuration.md#the-settings-file)). Any other store implements the same five methods: an in-memory `Config` that returns fixed settings and serves files from a map works, with `Watch` calling `notify` when the map changes.
+
+## `engine.Options`
+
+```go
+type Options struct {
+	Config           Config
+	Logger           *slog.Logger
+	Resource         func() *resource.Resource
+	Rand             *rand.Rand
+	Extra            func(engine.Round) []queries.Sample
+	Queries          queries.UserQueries
+	ReservedPrefixes []string
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `Config` | Where the settings and the files they name are read. Required: `Run` returns an error when it is nil |
+| `Logger` | Where the engine logs. Nil discards every record. The engine passes it to the packages it calls through the context |
+| `Resource` | Returns the OpenTelemetry resource of every exported metric and event. No setting adds attributes to it. The engine calls it at start and at every reload; a caller whose attributes change calls `notify` from its `Config.Watch`. When the attribute set differs from the one in force, the engine rebuilds the exporters in place ([configuration.md](configuration.md#hot-reload)). Nil, or a nil result, means an empty resource |
+| `Rand` | Seeds the jitter of the scheduler and the export loops. Nil means a random seed |
+| `Extra` | Samples the caller computes from the newest facts round, exported with each collection. A counter or histogram sample exports its `Start` as its start time ([engine.md](engine.md#the-extra-hook)). Nil means none |
+| `Queries` | Queries in the queries format, loaded before the queries files under the source name `builtin` (`sources.BuiltinSource`). A file can replace one by its key ([configuration.md](configuration.md#sources)) |
+| `ReservedPrefixes` | Metric name prefixes the caller reserves. A query with a metric name, after `metricPrefix`, that starts with one is disabled at load with the reason `metric names start with <prefix>`, as for `pgotlp_` ([configuration.md](configuration.md#parsing-and-validation)). `engine.Definitions` takes the same list. Nil reserves none |
+
+There is no clock in the public API ([testing.md](testing.md#unit-tests)).
+
+`engine.Round` describes the newest facts round (`engine/engine.go`):
+
+| Field | Meaning |
+|---|---|
+| `Outcome` | `RoundNone` before a round has ended since the configuration came into force, `RoundOK`, or `RoundFailed` |
+| `Err` | Why the round failed; nil unless `RoundFailed`. During a superuser refusal it wraps `planner.ErrSuperuser` |
+| `Duration` | How long the round took |
+| `Facts` | The facts read; zero unless `RoundOK` |
+| `Rounds`, `Failures` | Facts rounds ended, and failed, since `Run` started |
+
+`engine.Run(ctx, opts)` blocks until `ctx` ends. Invalid settings at start leave the engine idle until they become valid; invalid settings on reload keep the last good ones in force.
+
+## Parts for a caller's own pipeline
+
+A caller that exports metrics of its own builds on the same parts: `selfmetrics.NewMeterProvider(reader, views...)` gives a MeterProvider with the catalogue's views followed by the caller's, `selfmetrics.RegisterExport` registers the export self-metrics on its meter, and `export.NewLoop` exports what a `ManualReader` collects on its own tick. `sources.NewLoader(read, files, sensitive, builtin)` loads queries in the order the engine uses, `builtin` first. `executor.New(pool, limits)` runs one job once, the way the engine runs it: `Run` for a query, `RunEvent` for an event query whose window an `events.Windows` holds.
+
+## PostgreSQL sessions
+
+The engine connects to one server, at `postgres.host` and `postgres.port`, as `postgres.user`. A host that starts with `/` is a Unix socket directory. The password, if any, is read from `postgres.passwordFile` through `Config.ReadFile` at every connect.
+
+The role needs `pg_monitor` and nothing more. The library refuses to run queries while the session role is a superuser ([engine.md](engine.md#planning)).
+
+Startup and transaction settings (`pg/config.go`):
+
+- The startup packet sets `search_path=pg_catalog, public, pg_temp`, `standard_conforming_strings=on` and `application_name=pgotlp`.
+- The connection string sets every key that pgx would otherwise take from a `PG*` environment variable or from `$HOME` (`passfile`, `sslrootcert`, `options` and the rest), and the engine replaces the runtime parameters with its own, so the process environment changes no connection.
+- One limit: pgx has no switch for `PGSERVICE`. When it is set, pgx reads the service it names, and the connection string overrides every key that service sets. If pgx can't read that service, every connect fails with an error that names `PGSERVICE`.
+- `postgres.sslMode` takes the libpq values and defaults to `disable`. `verify-ca` and `verify-full` check the server against the system roots; the library sets no client certificate.
+- Every run and every facts round opens a read-only transaction. Its first statement sets, for that transaction only, `statement_timeout` to the query timeout, `lock_timeout` to `limits.lockTimeout`, `idle_in_transaction_session_timeout` to twice the query timeout, `jit=off` and `max_parallel_workers_per_gather=0`, and reads `rolsuper` of the session role. Nothing is set on the session, so `pg_settings` shows the server's values.
+- A query that reads `pg_settings` or `pg_show_all_settings` skips those limits, runs after a bare `rolsuper` check, and is bounded by the cancel request the connection sends at the run deadline (`executor/executor.go`, `queries/define.go`).
+- At a context's end the connection sends a cancel request, and closes the socket 2 s later if the statement hasn't ended.
+- Parse errors leave out the connection string, because pgx keeps the password in it.
+
+## Exporter environment
+
+The exporters use their own HTTP client and gRPC connection, built from the settings, so no `OTEL_EXPORTER_OTLP_*` or proxy variable changes where or how they send. Go's system CA pool still honours `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+
+The SDK's OTLP exporters still read the `OTEL_EXPORTER_OTLP_*` variables when they are built, and the settings replace what they read. They log a malformed headers value, the value included, to stderr through the OTel global logger.
+
+The event records' LoggerProvider adds the attributes of `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME` that `Options.Resource` does not set, because `sdk/log` merges `resource.Environment()` into any resource it is given. Metrics carry `Options.Resource` alone.
+
+`export.ClearEnv` unsets every `OTEL_*` variable in the process. The engine doesn't call it; the host decides whether to.

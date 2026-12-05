@@ -1,0 +1,26 @@
+# Performance and resources
+
+The settings bound the engine's memory, connections, series and time; each bound below names the setting or constant behind it.
+
+## Bounded by design
+
+- Connections: at most `postgres.maxConnections` open at once, dials included, and none kept idle ([engine.md](engine.md#execution)).
+- Series: `limits.maxSeriesPerQuery` per run and `limits.maxSeriesTotal` for the snapshot. A run over either cap is discarded, and a failed entry keeps its share of the total until it is replaced or dropped. `Extra` samples take only the room the snapshot leaves under `maxSeriesTotal`.
+- Rows: `limits.maxRowsPerQuery`; a run over it cancels its statement on the server.
+- Labels: `limits.maxLabelsPerSeries` columns and `limits.maxLabelValueLength` bytes per value.
+- Databases: `limits.maxDatabases` per query.
+- Export size: `exporter.maxPointsPerRequest` points per request, 16 MiB per HTTP request and 4 MiB per gRPC request, one tick in flight, and one deadline per tick.
+- Event memory: `maxQueuedBytes`, twice `maxBytesPerRun` per run in flight, and `maxOverlapHashes` hashes, with record sizes that cover each record's memory ([events.md](events.md#bounds)).
+- Self-metrics: every attribute value comes from configuration, and each instrument allows 10000 series.
+- Panic log: at most 1024 sites remembered ([engine.md](engine.md#execution)).
+- Time: every statement has `statement_timeout` and a context deadline, every connect a 5 s timeout, every facts round a deadline, every export attempt `exporter.timeout`, and every retry sequence ends within its export interval.
+
+## Cost per run
+
+Each run and each facts round opens and closes one connection. Each database has one worker, which runs its queries one at a time, without pipelined batches.
+
+## Scale
+
+- One engine monitors one server.
+- A collector gateway stays stateless, because the data is cumulative.
+- Memory grows with `limits.maxSeriesTotal`. The caller sizes the process for the caps it sets; the default cap is 50000 series.
