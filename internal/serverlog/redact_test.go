@@ -39,6 +39,16 @@ var _ = Describe("Redaction", func() {
 		{`SELECT dblink_connect('host=h password=pw')`, `SELECT dblink_connect('host=h password=xxxxx')`},
 		{`SELECT dblink_connect('password=p\''q host=h')`, `SELECT dblink_connect('password=xxxxx host=h')`},
 		{`password='' host=h`, `password=xxxxx host=h`},
+		{
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h password='' lead space'' dbname=d'`,
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h password=xxxxx dbname=d'`,
+		},
+		{
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h password=''' PUBLICATION p`,
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h password=xxxxx' PUBLICATION p`,
+		},
+		{`connection "host=h password=''" failed; user "bob"`, `connection "host=h password=xxxxx" failed; user "bob"`},
+		{`unterminated quoted string at or near "'password=''my secret"`, `unterminated quoted string at or near "'password=xxxxx`},
 	}
 
 	It("runs in linear time", func() {
