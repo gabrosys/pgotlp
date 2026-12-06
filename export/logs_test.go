@@ -59,9 +59,9 @@ func newLogServer(protocol string) *otlptest.Server {
 	return newGRPCServer(nil)
 }
 
-func newLogExporter(s settings.Settings) *export.LogExporter {
+func newEventsExporter(s settings.Settings) *export.LogExporter {
 	GinkgoHelper()
-	e, err := export.NewLogExporter(context.Background(), s, os.ReadFile)
+	e, err := export.NewEventsExporter(context.Background(), s, os.ReadFile)
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(func(ctx SpecContext) { Expect(e.Shutdown(ctx)).To(Succeed()) })
 	return e
@@ -221,7 +221,7 @@ var _ = Describe("Events export", func() {
 				attribute.String("service.name", "pg"), attribute.String("deployment.environment.name", "test"))
 			h := newEventHarness(1)
 			h.pipe = export.NewEventPipeline(res)
-			h.use(newLogExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
+			h.use(newEventsExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
 			h.enqueue(emit(h.pipe, 0, 2, 1))
 			h.start()
 
@@ -264,7 +264,7 @@ var _ = Describe("Events export", func() {
 			GinkgoT().Setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "x-junk=1")
 			srv := newLogServer(protocol)
 			h := newEventHarness(1)
-			h.use(newLogExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
+			h.use(newEventsExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
 			h.enqueue(emit(h.pipe, 0, 2, 1))
 			h.start()
 
@@ -285,7 +285,7 @@ var _ = Describe("Events export", func() {
 			s := eventSettings(protocol, logsEndpoint(protocol, srv))
 			s.Exporter.HeadersFile = writeFile(dir, "headers", []byte("Authorization=Bearer%20one, x-tenant = a\n"))
 			h := newEventHarness(1)
-			h.use(newLogExporter(s), 10*time.Second)
+			h.use(newEventsExporter(s), 10*time.Second)
 			h.enqueue(emit(h.pipe, 0, 1, 1))
 			h.start()
 			h.stepUntilRequests(srv, 1)
@@ -293,7 +293,7 @@ var _ = Describe("Events export", func() {
 
 			plain := eventSettings(protocol, logsEndpoint(protocol, srv))
 			plain.Exporter.Compression = "none"
-			h.use(newLogExporter(plain), 10*time.Second)
+			h.use(newEventsExporter(plain), 10*time.Second)
 			h.enqueue(emit(h.pipe, 1, 1, 1))
 			h.start()
 			h.stepUntilRequests(srv, 2)
@@ -321,7 +321,7 @@ var _ = Describe("Events export", func() {
 			s := eventSettings(protocol, logsEndpoint(protocol, srv))
 			s.Events.ExportInterval, s.Events.Timeout = 2*time.Second, time.Second
 			h := newEventHarness(1)
-			h.use(newLogExporter(s), 2*time.Second)
+			h.use(newEventsExporter(s), 2*time.Second)
 			h.enqueue(emit(h.pipe, 0, 3, 10))
 			h.start()
 
@@ -356,7 +356,7 @@ var _ = Describe("Events export", func() {
 			}
 			srv.Respond(fail)
 			h := newEventHarness(1)
-			h.use(newLogExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
+			h.use(newEventsExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
 			h.enqueue(emit(h.pipe, 0, 4, 10))
 			h.start()
 
@@ -381,7 +381,7 @@ var _ = Describe("Events export", func() {
 			}
 			srv.Respond(fail)
 			h := newEventHarness(1)
-			h.use(newLogExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
+			h.use(newEventsExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
 			h.enqueue(emit(h.pipe, 0, 4, 10))
 			h.stats.RetainEvents(map[selfmetrics.QueryDatabase]bool{{Query: "other", Database: "app"}: true})
 			h.start()
@@ -396,7 +396,7 @@ var _ = Describe("Events export", func() {
 			srv := newLogServer(protocol)
 			srv.Respond(otlptest.Response{Rejected: 3, Message: "bad"}, otlptest.Response{})
 			h := newEventHarness(1)
-			h.use(newLogExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
+			h.use(newEventsExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 10*time.Second)
 			h.enqueue(emit(h.pipe, 0, 10, 1))
 			h.start()
 
@@ -415,7 +415,7 @@ var _ = Describe("Events export", func() {
 		It("shutdown: sends the queued records in one last export ("+protocol+")", func() {
 			srv := newLogServer(protocol)
 			h := newEventHarness(1)
-			h.use(newLogExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 100*time.Second)
+			h.use(newEventsExporter(eventSettings(protocol, logsEndpoint(protocol, srv))), 100*time.Second)
 			h.start()
 			Eventually(h.clk.HasWaiters).Should(BeTrue())
 			h.enqueue(emit(h.pipe, 0, 5, 1))
@@ -435,7 +435,7 @@ var _ = Describe("Events export", func() {
 			s := eventSettings(protocol, logsEndpoint(protocol, srv))
 			s.Events.Timeout = 500 * time.Millisecond
 			h := newEventHarness(1)
-			h.use(newLogExporter(s), 100*time.Second)
+			h.use(newEventsExporter(s), 100*time.Second)
 			h.start()
 			Eventually(h.clk.HasWaiters).Should(BeTrue())
 			h.enqueue(emit(h.pipe, 0, 5, 1))
@@ -452,7 +452,7 @@ var _ = Describe("Events export", func() {
 	It("split: sends 2500 records in requests of 1000, 1000 and 500", func() {
 		srv := newLogServer(settings.ProtocolHTTP)
 		h := newEventHarness(1)
-		h.use(newLogExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), 10*time.Second)
+		h.use(newEventsExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), 10*time.Second)
 		h.enqueue(emit(h.pipe, 0, 2500, 1))
 		h.start()
 
@@ -467,7 +467,7 @@ var _ = Describe("Events export", func() {
 	It("split: sends records totalling over 4 MiB over gRPC in requests under 4 MiB", func() {
 		srv := newLogServer(settings.ProtocolGRPC)
 		h := newEventHarness(1)
-		h.use(newLogExporter(eventSettings(settings.ProtocolGRPC, logsEndpoint(settings.ProtocolGRPC, srv))), 10*time.Second)
+		h.use(newEventsExporter(eventSettings(settings.ProtocolGRPC, logsEndpoint(settings.ProtocolGRPC, srv))), 10*time.Second)
 		recs := emit(h.pipe, 0, 10, 1<<20)
 		for i := range recs {
 			recs[i].Size /= 2 // understated, so the SDK's size check splits the requests further
@@ -494,7 +494,7 @@ var _ = Describe("Events export", func() {
 			Header:     http.Header{"Location": []string{other.URL + "/v1/logs"}},
 		})
 		h := newEventHarness(1)
-		h.use(newLogExporter(eventSettings(settings.ProtocolHTTP, srv.URL+"/v1/logs")), 10*time.Second)
+		h.use(newEventsExporter(eventSettings(settings.ProtocolHTTP, srv.URL+"/v1/logs")), 10*time.Second)
 		h.enqueue(emit(h.pipe, 0, 2, 1))
 		h.start()
 
@@ -510,7 +510,7 @@ var _ = Describe("Events export", func() {
 		s := eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))
 		s.Events.ExportInterval, s.Events.Timeout = 2*time.Second, time.Second
 		h := newEventHarness(1)
-		h.use(newLogExporter(s), 2*time.Second)
+		h.use(newEventsExporter(s), 2*time.Second)
 		h.start()
 		heartbeat := func() float64 { return h.value("pgotlp_last_event_export_success_timestamp_seconds") }
 
@@ -544,7 +544,7 @@ var _ = Describe("Events export", func() {
 		Expect(offset).To(BeNumerically(">", time.Nanosecond))
 		srv := newLogServer(settings.ProtocolHTTP)
 		h := newEventHarness(7)
-		h.use(newLogExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), interval)
+		h.use(newEventsExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), interval)
 		h.enqueue(emit(h.pipe, 0, 1, 1))
 		h.start()
 
@@ -573,7 +573,7 @@ var _ = Describe("Events export", func() {
 		}
 		h := newEventHarness(1)
 		h.pipe = export.NewEventPipeline(resourceFor(map[string]string{"team": "a"}))
-		h.use(newLogExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), 10*time.Second)
+		h.use(newEventsExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), 10*time.Second)
 		h.enqueue(emit(h.pipe, 0, 1, 1))
 		h.start()
 		h.stepUntilRequests(srv, 1)
@@ -585,7 +585,7 @@ var _ = Describe("Events export", func() {
 		s.Events.ExportInterval, s.Events.Timeout = interval, time.Second
 		h.rnd = rand.New(rand.NewPCG(9, 9))                                          //nolint:gosec // seeded for reproducible timing
 		offset := time.Duration(rand.New(rand.NewPCG(9, 9)).Int64N(int64(interval))) //nolint:gosec // the seed under test
-		h.use(newLogExporter(s), interval)
+		h.use(newEventsExporter(s), interval)
 		h.enqueue(emit(h.pipe, 1, 1, 1))
 		h.start()
 		h.stepIdle(offset)

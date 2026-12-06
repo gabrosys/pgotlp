@@ -1012,7 +1012,7 @@ var _ = Describe("An engine on an in-memory Config", func() {
 			return exp, err
 		}))
 		// apply builds the events exporter after the metrics exporter.
-		DeferCleanup(engine.SetNewLogExporter(func(context.Context, settings.Settings, sources.ReadFile) (*export.LogExporter, error) {
+		DeferCleanup(engine.SetNewEventsExporter(func(context.Context, settings.Settings, sources.ReadFile) (*export.LogExporter, error) {
 			panic("events exporter broke")
 		}))
 		h := runWith(func(url string) *memConfig {

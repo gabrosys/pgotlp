@@ -448,11 +448,11 @@ func SetNewExporter(f func(context.Context, settings.Exporter, sources.ReadFile)
 	return func() { newExporter = prev }
 }
 
-// SetNewLogExporter makes apply build its events exporters with f and returns a function that restores the default.
-func SetNewLogExporter(f func(context.Context, settings.Settings, sources.ReadFile) (*export.LogExporter, error)) (restore func()) {
-	prev := newLogExporter
-	newLogExporter = f
-	return func() { newLogExporter = prev }
+// SetNewEventsExporter makes apply build its events exporters with f and returns a function that restores the default.
+func SetNewEventsExporter(f func(context.Context, settings.Settings, sources.ReadFile) (*export.LogExporter, error)) (restore func()) {
+	prev := newEventsExporter
+	newEventsExporter = f
+	return func() { newEventsExporter = prev }
 }
 
 // SkippedEventRun plans the event job job, finishes a run of it that read up to upper and runs it once more
@@ -551,9 +551,9 @@ func SkippedEventRun(ctx context.Context, job planner.Job, upper time.Time) (bef
 // CountEventBuilds makes the constructors of the events exporter, pipeline and loop count their calls. It
 // returns the counts so far and the function that restores the constructors.
 func CountEventBuilds() (count func() (exporters, pipelines, loops int), restore func()) {
-	prevExp, prevPipe, prevLoop := newLogExporter, newEventPipeline, newEventLoop
+	prevExp, prevPipe, prevLoop := newEventsExporter, newEventPipeline, newEventLoop
 	var exporters, pipelines, loops atomic.Int32
-	newLogExporter = func(ctx context.Context, s settings.Settings, read sources.ReadFile) (*export.LogExporter, error) {
+	newEventsExporter = func(ctx context.Context, s settings.Settings, read sources.ReadFile) (*export.LogExporter, error) {
 		exporters.Add(1)
 		return prevExp(ctx, s, read)
 	}
@@ -568,7 +568,7 @@ func CountEventBuilds() (count func() (exporters, pipelines, loops int), restore
 		return prevLoop(q, exp, rnd, stats, interval, maxRecords)
 	}
 	count = func() (int, int, int) { return int(exporters.Load()), int(pipelines.Load()), int(loops.Load()) }
-	restore = func() { newLogExporter, newEventPipeline, newEventLoop = prevExp, prevPipe, prevLoop }
+	restore = func() { newEventsExporter, newEventPipeline, newEventLoop = prevExp, prevPipe, prevLoop }
 	return count, restore
 }
 

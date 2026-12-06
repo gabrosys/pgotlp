@@ -484,11 +484,11 @@ func (e *engine) onChange(ctx context.Context) {
 // newExporter builds the exporter apply hands to the export loop.
 var newExporter = export.NewExporter
 
-// newLogExporter, newEventPipeline and newEventLoop build what the events export runs on.
+// newEventsExporter, newEventPipeline and newEventLoop build what the events export runs on.
 var (
-	newLogExporter   = export.NewLogExporter
-	newEventPipeline = export.NewEventPipeline
-	newEventLoop     = export.NewEventLoop
+	newEventsExporter = export.NewEventsExporter
+	newEventPipeline  = export.NewEventPipeline
+	newEventLoop      = export.NewEventLoop
 )
 
 // newLogsExporter, newLogPipeline, newLogLoop and newLogReader build what the server log export runs on.
@@ -522,7 +522,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 	var logExp *export.LogExporter
 	if s.Events != nil && (e.events.Load() == nil || rebuild || eventExport(prev.settings) != eventExport(s)) {
 		var err error
-		if logExp, err = newLogExporter(ctx, s, e.cfg.ReadFile); err != nil {
+		if logExp, err = newEventsExporter(ctx, s, e.cfg.ReadFile); err != nil {
 			return fmt.Errorf("create the events exporter: %w", err)
 		}
 		// logExp is still set only when a panic stops apply before the events export loop takes it.

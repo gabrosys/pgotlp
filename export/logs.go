@@ -35,9 +35,9 @@ type LogExporter struct {
 	shutdown sync.Once
 }
 
-// NewLogExporter builds the events exporter from s.EventsExporter, and reads its TLS and header files
+// NewEventsExporter builds the events exporter from s.EventsExporter, and reads its TLS and header files
 // once with read.
-func NewLogExporter(ctx context.Context, s settings.Settings, read sources.ReadFile) (*LogExporter, error) {
+func NewEventsExporter(ctx context.Context, s settings.Settings, read sources.ReadFile) (*LogExporter, error) {
 	if s.Events == nil {
 		return nil, errors.New("events exporter: no events settings")
 	}
