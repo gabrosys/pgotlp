@@ -4,7 +4,7 @@ The engine reads its settings through `engine.Config` ([architecture.md](archite
 
 ## Settings
 
-`settings.Settings` holds these keys. `settings.Defaults` and `settings.DefaultEvents` give the defaults (`settings/load.go`); `Settings.Validate` checks every rule and reports all violations together (`settings/settings.go`).
+`settings.Settings` holds these keys. `settings.Defaults`, `settings.DefaultEvents` and `settings.DefaultLogs` give the defaults (`settings/load.go`); `Settings.Validate` checks every rule and reports all violations together (`settings/settings.go`).
 
 | Key | Default | Rule |
 |---|---|---|
@@ -43,6 +43,7 @@ The engine reads its settings through `engine.Config` ([architecture.md](archite
 | `exporter.timeout` | the lower of 10s and half the interval | Above 0, at most half of `exporter.interval`. Per attempt |
 | `exporter.maxPointsPerRequest` | 2000 | At least 1 |
 | `events` | absent | Without it there are no event queries and no events exporter ([events.md](events.md#configuration)) |
+| `logs` | absent | Without it the engine reads no server log ([logs.md](logs.md#configuration)) |
 
 Any TLS option with an `http://` endpoint is rejected. Messages about the endpoint show it redacted: user info, query and fragment become `xxxxx`.
 
@@ -98,7 +99,7 @@ Outcomes of one source (`sources/sources.go`):
 `engine.FileConfig(path)` reads the settings from a YAML file (`engine/config.go`, `settings/load.go`):
 
 - strict YAML: one document, unknown keys rejected, `resourceAttributes` among them, since `Options.Resource` is the only source of resource attributes;
-- relative paths resolved against the file's directory;
+- relative paths resolved against the file's directory, `logs.directory` included;
 - an `exporter.timeout` or a group `interval` written as 0 is kept, and fails validation, instead of taking the default.
 
 It watches the directories of the settings file and of every file the settings name, not the files themselves, so a rename or a symlink swap counts as a change. It re-reads the file list every 5 s, retries a failed watch at that pace, and logs each failure once when it starts and once when it recovers (`sources/watch.go`).
@@ -111,6 +112,7 @@ It watches the directories of the settings file and of every file the settings n
 - A change to the exporter settings, or to the content of its headers or TLS files, builds a new exporter and a new export loop; the old loop shuts its exporter down. A change to the exporter's files alone keeps the generation.
 - Each reload also calls `Options.Resource`. When the attribute set it returns differs from the one in force, the engine builds a new metrics exporter and export loop and, with events, a new events exporter, pipeline and export loop, with no new generation. The scheduler, the plan, the event windows, the event queue and the self-metric counters keep their state.
 - A change to the connection settings, the limits or the planning cycle swaps the connection pool.
+- A change to the `logs` block follows [logs.md](logs.md#configuration); the reader keeps the positions of the files it still tracks.
 - When `Settings` returns an error that wraps `ErrNotReady`, the engine keeps the configuration in force, counts no load, logs the reason once at info level, and waits for the next notification.
 - When it returns an error that wraps `ErrNoConfiguration`, the engine stops its export loops, its queries and its pool, logs the reason once, and keeps watching.
 - A reload that panics counts a `pgotlp_config_loads_total` error, shuts down any exporter it built, and runs again 1 s later on the same input, so a deterministic panic retries every second and is logged once.

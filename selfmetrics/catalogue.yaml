@@ -102,13 +102,50 @@
   name: otel.sdk.exporter.log.exported
   instrument: counter
   unit: "{log_record}"
-  description: Event records an export request sent; rejected records count as failed with error.type=rejected. error.type is set only on failure.
+  description: Event and server log records an export request sent; rejected records count as failed with error.type=rejected. error.type is set only on failure. otel.component.name ends in /0 for the events exporter and /1 for the logs exporter.
   attributes: [error.type, otel.component.type, otel.component.name, server.address, server.port]
 - component: engine
   name: pgotlp_last_event_export_success_timestamp_seconds
   instrument: gauge
   unit: s
   description: Unix time of the last events export request with at least one record the backend accepted.
+- component: engine
+  name: pgotlp_log_lines_total
+  instrument: counter
+  unit: "{line}"
+  description: Server log lines read, by outcome (queued, filtered, invalid, too_large).
+  attributes: [outcome]
+- component: engine
+  name: pgotlp_log_records_dropped_total
+  instrument: counter
+  unit: "{record}"
+  description: Server log records dropped, by reason (export).
+  attributes: [reason]
+- component: engine
+  name: pgotlp_log_queue_bytes
+  instrument: gauge
+  unit: By
+  description: Server log records waiting for export, counted as pgotlp_event_queue_bytes counts event records.
+- component: engine
+  name: pgotlp_log_files
+  instrument: gauge
+  unit: "{file}"
+  description: Server log files tracked.
+- component: engine
+  name: pgotlp_log_lag_bytes
+  instrument: gauge
+  unit: By
+  description: Bytes of the tracked server log files not yet read, at the end of the last poll.
+- component: engine
+  name: pgotlp_log_read_errors_total
+  instrument: counter
+  unit: "{error}"
+  description: Failed server log directory listings and file reads.
+- component: engine
+  name: pgotlp_last_log_export_success_timestamp_seconds
+  instrument: gauge
+  unit: s
+  description: Unix time of the last logs export request with at least one record the backend accepted.
 - component: export
   name: pgotlp_exports_total
   instrument: counter

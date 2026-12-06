@@ -35,13 +35,27 @@ type LogExporter struct {
 	shutdown sync.Once
 }
 
-// NewLogExporter builds the events exporter from s.EventsExporter, and reads its TLS and header files
+// NewEventsExporter builds the events exporter from s.EventsExporter, and reads its TLS and header files
 // once with read.
-func NewLogExporter(ctx context.Context, s settings.Settings, read sources.ReadFile) (*LogExporter, error) {
+func NewEventsExporter(ctx context.Context, s settings.Settings, read sources.ReadFile) (*LogExporter, error) {
 	if s.Events == nil {
 		return nil, errors.New("events exporter: no events settings")
 	}
-	l, m, err := newLink(s.EventsExporter(), componentLogsHTTP, componentLogsGRPC, read)
+	return newLogExporter(ctx, s.EventsExporter(), read)
+}
+
+// NewLogsExporter builds the logs exporter from s.LogsExporter, and reads its TLS and header files
+// once with read.
+func NewLogsExporter(ctx context.Context, s settings.Settings, read sources.ReadFile) (*LogExporter, error) {
+	if s.Logs == nil {
+		return nil, errors.New("logs exporter: no logs settings")
+	}
+	return newLogExporter(ctx, s.LogsExporter(), read)
+}
+
+// newLogExporter builds an OTLP logs exporter from es.
+func newLogExporter(ctx context.Context, es settings.Exporter, read sources.ReadFile) (*LogExporter, error) {
+	l, m, err := newLink(es, componentLogsHTTP, componentLogsGRPC, read)
 	if err != nil {
 		return nil, err
 	}

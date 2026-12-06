@@ -100,14 +100,24 @@ type EventQueue struct {
 	bytes    int
 	maxBytes int
 	closed   bool // set by Close: Enqueue refuses every record
-	stats    *selfmetrics.Stats
+	stats    signalStats
 
 	sending sync.Mutex // held while an export sends from the head, so two loops never send the same records
 }
 
 // NewEventQueue returns an empty queue of at most maxBytes, which reports its bytes to stats.
 func NewEventQueue(maxBytes int, stats *selfmetrics.Stats) *EventQueue {
-	stats.EventQueueBytes(0)
+	return newQueue(maxBytes, eventStats(stats))
+}
+
+// NewLogQueue returns an empty queue of server log records of at most maxBytes, which reports its bytes to
+// stats as pgotlp_log_queue_bytes. Its records carry no query or database.
+func NewLogQueue(maxBytes int, stats *selfmetrics.Stats) *EventQueue {
+	return newQueue(maxBytes, logStats(stats))
+}
+
+func newQueue(maxBytes int, stats signalStats) *EventQueue {
+	stats.queueBytes(0)
 	return &EventQueue{maxBytes: maxBytes, stats: stats}
 }
 
@@ -134,7 +144,7 @@ func (q *EventQueue) Enqueue(recs []EventRecord) bool {
 	}
 	q.recs = append(q.recs, recs...)
 	q.bytes += n
-	q.stats.EventQueueBytes(q.held())
+	q.stats.queueBytes(q.held())
 	return true
 }
 
@@ -215,5 +225,5 @@ func (q *EventQueue) remove(n int) {
 	case q.sent > len(q.recs)/2:
 		q.realloc(0)
 	}
-	q.stats.EventQueueBytes(q.held())
+	q.stats.queueBytes(q.held())
 }

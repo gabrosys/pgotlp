@@ -27,6 +27,7 @@ import (
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/producer"
 	"github.com/gabrosys/pgotlp/internal/scheduler"
+	"github.com/gabrosys/pgotlp/internal/serverlog"
 	"github.com/gabrosys/pgotlp/internal/snapshot"
 	"github.com/gabrosys/pgotlp/internal/version"
 	"github.com/gabrosys/pgotlp/pg"
@@ -172,6 +173,51 @@ func (q runQueue) Enqueue(recs []events.Record) bool {
 	return q.sink.queue.Enqueue(out)
 }
 
+// logSink is where the server log reader puts its records.
+type logSink struct {
+	pipeline *export.EventPipeline // gives the records the resource and the scope
+	queue    *export.EventQueue
+	maxBytes int // the queue's cap: a larger record never fits
+}
+
+// enqueue emits rec through the pipeline and queues the record it built. It returns the line's outcome, or ""
+// when the queue has no room now.
+func (s *logSink) enqueue(ctx context.Context, rec serverlog.Record) serverlog.Outcome {
+	if rec.Size > s.maxBytes {
+		return serverlog.OutcomeTooLarge
+	}
+	ctx, buf := export.WithRunBuffer(ctx)
+	s.pipeline.Logger().Emit(ctx, rec.Record)
+	built := buf.Records()
+	if len(built) != 1 || !s.queue.Enqueue([]export.EventRecord{{Record: built[0], Size: rec.Size}}) {
+		return ""
+	}
+	return serverlog.OutcomeQueued
+}
+
+// readerSpec is what a server log reader is built from besides the rules.
+type readerSpec struct {
+	directory, files string
+	pollInterval     time.Duration
+	maxFiles         int
+	maxLineBytes     int
+	maxBytesPerPoll  int
+}
+
+func newReaderSpec(l *settings.Logs) readerSpec {
+	return readerSpec{
+		directory: l.Directory, files: l.Files, pollInterval: l.PollInterval,
+		maxFiles: l.Limits.MaxFiles, maxLineBytes: l.Limits.MaxLineBytes, maxBytesPerPoll: l.Limits.MaxBytesPerPoll,
+	}
+}
+
+// readerRun is a running server log reader.
+type readerRun struct {
+	*loopRun
+	reader *serverlog.Reader
+	spec   readerSpec
+}
+
 // loopRun is a running export loop.
 type loopRun struct {
 	cancel context.CancelFunc
@@ -199,6 +245,7 @@ type engine struct {
 	round   atomic.Pointer[Round]     // the newest facts round; nil before the first
 	files   atomic.Pointer[[]string]  // what the watch covers besides the settings
 	events  atomic.Pointer[eventSink] // nil without events in the settings in force
+	logs    atomic.Pointer[logSink]   // nil without logs in the settings in force
 	changed chan struct{}             // the watch saw a change
 	early   chan struct{}             // a run lost its connection
 
@@ -208,7 +255,10 @@ type engine struct {
 
 	// The fields below belong to the control goroutine.
 	loop          *loopRun
-	eventLoop     *loopRun // nil without events in the settings in force
+	eventLoop     *loopRun        // nil without events in the settings in force
+	logLoop       *loopRun        // nil without logs in the settings in force
+	logReader     *readerRun      // nil without logs in the settings in force
+	logIdle       <-chan struct{} // the Idle of the last reader stopped without a successor; nil without one
 	factsTimer    clock.Timer
 	earlyTimer    clock.Timer
 	lastFacts     time.Time
@@ -389,6 +439,7 @@ func (e *engine) shutdown(ctx context.Context, stopSched context.CancelFunc, sch
 	<-schedDone
 	// After the scheduler, so the last export takes the records of the last runs.
 	stopRun(&e.eventLoop)
+	e.stopLogs()
 	if r := e.setRunner(nil); r != nil {
 		r.pool.Close()
 	}
@@ -433,17 +484,25 @@ func (e *engine) onChange(ctx context.Context) {
 // newExporter builds the exporter apply hands to the export loop.
 var newExporter = export.NewExporter
 
-// newLogExporter, newEventPipeline and newEventLoop build what the events export runs on.
+// newEventsExporter, newEventPipeline and newEventLoop build what the events export runs on.
 var (
-	newLogExporter   = export.NewLogExporter
-	newEventPipeline = export.NewEventPipeline
-	newEventLoop     = export.NewEventLoop
+	newEventsExporter = export.NewEventsExporter
+	newEventPipeline  = export.NewEventPipeline
+	newEventLoop      = export.NewEventLoop
+)
+
+// newLogsExporter, newLogPipeline, newLogLoop and newLogReader build what the server log export runs on.
+var (
+	newLogsExporter = export.NewLogsExporter
+	newLogPipeline  = export.NewEventPipeline
+	newLogLoop      = export.NewLogLoop
+	newLogReader    = serverlog.NewReader
 )
 
 // apply sets up next in place of prev, which is nil the first time: it builds the exporter, and the events
-// exporter when s has events, when their settings, their files or the resource changed, swaps the pool when
-// the connection settings, the limits or the planning cycle changed, and hands each exporter to a new
-// export loop. On error nothing has changed.
+// and logs exporters when s has events or logs, when their settings, their files or the resource changed,
+// swaps the pool when the connection settings, the limits or the planning cycle changed, hands each exporter
+// to a new export loop and runs the server log reader. On error nothing has changed.
 func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 	s := next.settings
 	rebuild := prev == nil || prev.exporterDigest != next.exporterDigest || !prev.resource.Equal(next.resource)
@@ -463,15 +522,35 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 	var logExp *export.LogExporter
 	if s.Events != nil && (e.events.Load() == nil || rebuild || eventExport(prev.settings) != eventExport(s)) {
 		var err error
-		if logExp, err = newLogExporter(ctx, s, e.cfg.ReadFile); err != nil {
+		if logExp, err = newEventsExporter(ctx, s, e.cfg.ReadFile); err != nil {
 			return fmt.Errorf("create the events exporter: %w", err)
 		}
 		// logExp is still set only when a panic stops apply before the events export loop takes it.
 		defer func() {
 			if logExp != nil {
-				shutdownLogExporter(ctx, logExp)
+				shutdownLogExporter(ctx, logExp, "shut down events exporter")
 			}
 		}()
+	}
+
+	var logsExp *export.LogExporter
+	var rules *serverlog.Rules
+	if s.Logs != nil {
+		var err error
+		if rules, err = serverlog.NewRules(*s.Logs); err != nil {
+			return fmt.Errorf("compile the logs rules: %w", err)
+		}
+		if e.logs.Load() == nil || rebuild || logsExport(prev.settings) != logsExport(s) {
+			if logsExp, err = newLogsExporter(ctx, s, e.cfg.ReadFile); err != nil {
+				return fmt.Errorf("create the logs exporter: %w", err)
+			}
+			// logsExp is still set only when a panic stops apply before the logs export loop takes it.
+			defer func() {
+				if logsExp != nil {
+					shutdownLogExporter(ctx, logsExp, "shut down logs exporter")
+				}
+			}()
+		}
 	}
 
 	// Nothing below fails.
@@ -479,6 +558,8 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 	res := next.resource
 	e.setEvents(ctx, s, res, logExp)
 	logExp = nil
+	e.setLogs(ctx, s, res, logsExp, rules)
+	logsExp = nil
 	e.store.SetMaxSeriesTotal(s.Limits.MaxSeriesTotal)
 	newPool := e.runner == nil || e.runner.spec != newPoolSpec(s) || e.runner.limits != s.Limits
 	if newPool {
@@ -495,7 +576,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 	return nil
 }
 
-// eventExportSpec is what the events exporter and its loop are built from besides the resource and the files.
+// eventExportSpec is what the events or logs exporter and its loop are built from besides the resource and the files.
 type eventExportSpec struct {
 	settings.Exporter
 	maxRecords int
@@ -507,6 +588,77 @@ func eventExport(s settings.Settings) eventExportSpec {
 		return eventExportSpec{}
 	}
 	return eventExportSpec{Exporter: s.EventsExporter(), maxRecords: s.Events.MaxRecordsPerRequest}
+}
+
+// logsExport returns the eventExportSpec of the logs export of s; the zero value without logs.
+func logsExport(s settings.Settings) eventExportSpec {
+	if s.Logs == nil {
+		return eventExportSpec{}
+	}
+	return eventExportSpec{Exporter: s.LogsExporter(), maxRecords: s.Logs.MaxRecordsPerRequest}
+}
+
+// setLogs runs the server log of s with rules, and stops it when s has no logs. A new logs exporter exp, nil
+// when it is unchanged, takes a pipeline for res and a new export loop; the queue and its records stay. A
+// change to the reader's settings starts a new reader with the positions of the old one.
+func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource.Resource, exp *export.LogExporter, rules *serverlog.Rules) {
+	l := s.Logs
+	if l == nil {
+		e.stopLogs()
+		return
+	}
+	next := &logSink{maxBytes: l.Limits.MaxQueuedBytes}
+	if prev := e.logs.Load(); prev != nil {
+		next.pipeline, next.queue = prev.pipeline, prev.queue
+		next.queue.SetMaxBytes(l.Limits.MaxQueuedBytes)
+	} else {
+		next.queue = export.NewLogQueue(l.Limits.MaxQueuedBytes, e.stats)
+	}
+	if exp != nil {
+		next.pipeline = newLogPipeline(res)
+		stopRun(&e.logLoop)
+		loop := newLogLoop(next.queue, exp, e.newRand(), e.stats, l.ExportInterval, l.MaxRecordsPerRequest)
+		e.logLoop = goRun(ctx, "run the logs export loop", loop.Run)
+	}
+	e.logs.Store(next)
+
+	spec := newReaderSpec(l)
+	if old := e.logReader; old != nil && old.spec == spec {
+		old.reader.SetRules(rules)
+		return
+	}
+	sink := func(rec serverlog.Record) serverlog.Outcome {
+		if cur := e.logs.Load(); cur != nil {
+			return cur.enqueue(ctx, rec)
+		}
+		return ""
+	}
+	r := newLogReader(*l, rules, sink, e.stats)
+	if old := e.logReader; old != nil {
+		stopRun(&old.loopRun)
+		r.TakeOver(old.reader)
+	} else if e.logIdle != nil {
+		r.After(e.logIdle)
+	}
+	e.logIdle = nil
+	e.logReader = &readerRun{reader: r, spec: spec, loopRun: goRun(ctx, "run the server log reader", func(ctx context.Context) error {
+		r.Run(ctx)
+		return nil
+	})}
+}
+
+// stopLogs stops the server log reader, then the logs export loop after one last export.
+func (e *engine) stopLogs() {
+	if e.logReader != nil {
+		stopRun(&e.logReader.loopRun)
+		e.logIdle = e.logReader.reader.Idle()
+		e.logReader = nil
+	}
+	if prev := e.logs.Swap(nil); prev != nil {
+		prev.queue.Close()
+	}
+	stopRun(&e.logLoop)
+	e.stats.DropLogExport()
 }
 
 // setEvents points the event runs at the events export of s, and stops it and drops its series when s
@@ -538,12 +690,12 @@ func (e *engine) setEvents(ctx context.Context, s settings.Settings, res *resour
 	e.events.Store(next)
 }
 
-// shutdownLogExporter shuts exp down within shutdownTimeout and logs a failure.
-func shutdownLogExporter(ctx context.Context, exp *export.LogExporter) {
+// shutdownLogExporter shuts exp down within shutdownTimeout and logs a failure with msg.
+func shutdownLogExporter(ctx context.Context, exp *export.LogExporter, msg string) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
 	if err := exp.Shutdown(sctx); err != nil {
-		logctx.From(ctx).Error("shut down events exporter", "error", err, "otel.component.type", exp.ComponentType())
+		logctx.From(ctx).Error(msg, "error", err, "otel.component.type", exp.ComponentType())
 	}
 }
 
@@ -608,6 +760,7 @@ func (e *engine) teardown() {
 	e.active.Store(false)
 	e.events.Store(nil)
 	stopRun(&e.eventLoop)
+	e.stopLogs()
 	e.round.Store(&Round{Rounds: e.rounds, Failures: e.roundFailures})
 	e.factsFailures = 0
 	e.factsFailing = false
@@ -642,15 +795,18 @@ func (e *engine) startLoop(ctx context.Context, res *resource.Resource, exp *exp
 // stopLoop stops the export loop and waits until it has shut its exporters down.
 func (e *engine) stopLoop() { stopRun(&e.loop) }
 
-// goRun runs run in a goroutine until the loopRun it returns is stopped, and logs its error as what.
+// goRun runs run in a goroutine until the loopRun it returns is stopped, and logs its error or panic as what.
 func goRun(ctx context.Context, what string, run func(context.Context) error) *loopRun {
 	lctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := run(lctx); err != nil {
-			logctx.From(ctx).Error(what, "error", err)
-		}
+		logger := logctx.From(ctx)
+		safe.Call(logger, what, func() {
+			if err := run(lctx); err != nil {
+				logger.Error(what, "error", err)
+			}
+		})
 	}()
 	return &loopRun{cancel: cancel, done: done}
 }

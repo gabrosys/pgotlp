@@ -45,6 +45,13 @@ var _ = Describe("Catalogue", func() {
 				[]string{"error.type", "otel.component.type", "otel.component.name", "server.address", "server.port"},
 			},
 			{"pgotlp_last_event_export_success_timestamp_seconds", "gauge", "s", nil},
+			{"pgotlp_log_lines_total", "counter", "{line}", []string{"outcome"}},
+			{"pgotlp_log_records_dropped_total", "counter", "{record}", []string{"reason"}},
+			{"pgotlp_log_queue_bytes", "gauge", "By", nil},
+			{"pgotlp_log_files", "gauge", "{file}", nil},
+			{"pgotlp_log_lag_bytes", "gauge", "By", nil},
+			{"pgotlp_log_read_errors_total", "counter", "{error}", nil},
+			{"pgotlp_last_log_export_success_timestamp_seconds", "gauge", "s", nil},
 			{"pgotlp_exports_total", "counter", "{export}", []string{"outcome"}},
 			{"pgotlp_last_export_success_timestamp_seconds", "gauge", "s", nil},
 			{

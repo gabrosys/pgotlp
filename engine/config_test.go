@@ -15,6 +15,7 @@ import (
 	"maps"
 	"math/big"
 	mathrand "math/rand/v2"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -654,6 +655,25 @@ var _ = Describe("FileConfig", func() {
 		_, _, err := engine.FileConfig(filepath.Join(GinkgoT().TempDir(), "absent.yaml")).Settings()
 		Expect(err).To(MatchError(fs.ErrNotExist))
 	})
+
+	It("resolves logs.directory", func() {
+		dir := GinkgoT().TempDir()
+		write := func(logsDir string) string {
+			p := filepath.Join(dir, "settings.yaml")
+			data := "postgres: {host: db, user: monitor}\nexporter: {endpoint: http://c/v1/metrics}\n" +
+				"logs: {directory: " + logsDir + ", endpoint: http://c/v1/logs}\n"
+			Expect(os.WriteFile(p, []byte(data), 0o600)).To(Succeed())
+			return p
+		}
+
+		s, _, err := engine.FileConfig(write("logs")).Settings()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.Logs.Directory).To(Equal(filepath.Join(dir, "logs")))
+
+		s, _, err = engine.FileConfig(write("/var/log/pg")).Settings()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.Logs.Directory).To(Equal("/var/log/pg"))
+	})
 })
 
 var _ = Describe("An engine on an in-memory Config", func() {
@@ -992,7 +1012,7 @@ var _ = Describe("An engine on an in-memory Config", func() {
 			return exp, err
 		}))
 		// apply builds the events exporter after the metrics exporter.
-		DeferCleanup(engine.SetNewLogExporter(func(context.Context, settings.Settings, sources.ReadFile) (*export.LogExporter, error) {
+		DeferCleanup(engine.SetNewEventsExporter(func(context.Context, settings.Settings, sources.ReadFile) (*export.LogExporter, error) {
 			panic("events exporter broke")
 		}))
 		h := runWith(func(url string) *memConfig {

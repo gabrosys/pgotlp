@@ -11,6 +11,8 @@ The settings bound the engine's memory, connections, series and time; each bound
 - Databases: `limits.maxDatabases` per query.
 - Export size: `exporter.maxPointsPerRequest` points per request, 16 MiB per HTTP request and 4 MiB per gRPC request, one tick in flight, and one deadline per tick.
 - Event memory: `maxQueuedBytes`, twice `maxBytesPerRun` per run in flight, and `maxOverlapHashes` hashes, with record sizes that cover each record's memory ([events.md](events.md#bounds)).
+- Server log memory: `logs.limits.maxQueuedBytes`, a read buffer and a few copies of one line of `logs.limits.maxLineBytes`, the state of `logs.limits.maxFiles` files, and at most one stuck poll per `engine.Run`; a full queue pauses reading ([logs.md](logs.md#bounds)).
+- Server log time: no file descriptor outlives a poll, except in a poll stuck in a file call, and each poll reads at most `logs.limits.maxBytesPerPoll`.
 - Self-metrics: every attribute value comes from configuration, and each instrument allows 10000 series.
 - Panic log: at most 1024 sites remembered ([engine.md](engine.md#execution)).
 - Time: every statement has `statement_timeout` and a context deadline, every connect a 5 s timeout, every facts round a deadline, every export attempt `exporter.timeout`, and every retry sequence ends within its export interval.
