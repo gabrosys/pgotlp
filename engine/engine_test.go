@@ -132,12 +132,23 @@ var _ = Describe("Options.Extra", func() {
 	It("gets the facts, the error, the duration and the counts of the facts rounds", func() {
 		var mu sync.Mutex // guards seen
 		var seen []engine.Round
+		next := make(chan struct{}) // holds the failed round until Extra has seen the good one
+		var held time.Duration      // fake time the failed round was held; guarded by mu
 		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), httpFiles()) },
 			func(ctx context.Context, round int) (planner.Facts, error) {
 				switch round {
 				case 0:
 					return memPrimary, nil
 				case 1:
+					start := clock.Now()
+					select {
+					case <-next:
+					case <-ctx.Done():
+						return planner.Facts{}, ctx.Err()
+					}
+					mu.Lock()
+					held = clock.Since(start)
+					mu.Unlock()
 					// The failed round takes 250ms of the fake clock.
 					if c, ok := clock.Get().(interface{ Step(time.Duration) }); ok {
 						c.Step(250 * time.Millisecond)
@@ -169,13 +180,16 @@ var _ = Describe("Options.Extra", func() {
 		Expect(ok.Facts.Databases).To(Equal(memPrimary.Databases))
 		Expect(ok.Failures).To(BeZero())
 
+		close(next)
 		h.advance(func() bool { return last().Rounds == 2 })
 		failed := last()
 		Expect(failed.Outcome).To(Equal(engine.RoundFailed))
 		Expect(failed.Err).To(MatchError(fs.ErrNotExist))
 		Expect(failed.Facts.Databases).To(BeEmpty())
 		Expect(failed.Failures).To(BeEquivalentTo(1))
-		Expect(failed.Duration).To(Equal(250 * time.Millisecond))
+		mu.Lock()
+		defer mu.Unlock()
+		Expect(failed.Duration).To(Equal(held + 250*time.Millisecond))
 	})
 
 	It("counts a round that panics after a good gather as failed", func() {
