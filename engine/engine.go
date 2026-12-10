@@ -257,6 +257,10 @@ type engine struct {
 	runner  *runner
 	refused bool // the session role is a superuser: runJob runs nothing
 
+	// seriesMu makes reading the snapshot's series and setting pgotlp_series one step, so concurrent runs can't
+	// leave an older count.
+	seriesMu sync.Mutex
+
 	// The fields below belong to the control goroutine.
 	loop          *loopRun
 	eventLoop     *loopRun        // nil without events in the settings in force
@@ -895,7 +899,9 @@ func (e *engine) record(ctx context.Context, res executor.Result) {
 			e.requestFacts()
 		}
 		e.stats.QueryRun(job.Query, job.Database, outcome, res.Duration, res.Started)
+		e.seriesMu.Lock()
 		e.stats.Series(e.store.Series())
+		e.seriesMu.Unlock()
 	})
 }
 
