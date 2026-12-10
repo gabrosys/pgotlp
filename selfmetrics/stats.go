@@ -166,7 +166,7 @@ func (s *Stats) QueryRun(query, database string, o Outcome, d time.Duration, at 
 	}
 }
 
-// QueryCapped records how many series a capped query would have produced.
+// QueryCapped records the series a capped run had counted when it stopped.
 func (s *Stats) QueryCapped(query, database string, wouldBe int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

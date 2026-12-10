@@ -10,11 +10,11 @@ Metrics the engine reports about itself. The engine also exports the Go runtime 
 | `pgotlp_query_last_duration_seconds` | gauge | `s` | `query`, `database` | Duration of the last run of a query. |
 | `pgotlp_query_last_success_timestamp_seconds` | gauge | `s` | `query`, `database` | Unix time of the last run of a query with outcome ok, zero rows included. |
 | `pgotlp_query_interval_seconds` | gauge | `s` | `query` | Effective run interval of a query. |
-| `pgotlp_query_capped_series` | gauge | `{series}` | `query`, `database` | Series a capped query would have produced in its last run. |
+| `pgotlp_query_capped_series` | gauge | `{series}` | `query`, `database` | Series a capped run had counted when it stopped. |
 | `pgotlp_query_dropped_series_total` | counter | `{series}` | `query`, `database`, `reason` | Series dropped from a query, by reason (conversion, label, label_too_long, duplicate, series_total). Samples of the Extra hook count under query "extra". |
 | `pgotlp_series` | gauge | `{series}` |  | Series currently held in the snapshot for export. Samples of the Extra hook are not counted, though they count against limits.maxSeriesTotal. |
 | `pgotlp_config_loads_total` | counter | `{load}` | `source`, `outcome` | Configuration loads by source and outcome (ok, error, denied). |
-| `pgotlp_config_duplicate_queries_total` | counter | `{query}` | `source` | Duplicate query names found while loading a source. |
+| `pgotlp_config_duplicate_queries_total` | counter | `{query}` | `source` | Duplicate query keys found while loading a source. |
 | `pgotlp_config_info` | gauge |  | `generation`, `hash` | Always 1; the active configuration generation and hash are attributes. |
 | `pgotlp_check` | gauge |  | `check` | 1 if a live check holds, 0 otherwise, from the last facts round that reached PostgreSQL (pg_monitor, read_only, track_io_timing, track_wal_io_timing, track_functions, superuser). read_only checks the engine's transactions, so it is 1 while they run read-only (transaction_read_only=on). superuser is 1 while the session role is a superuser; the engine then runs no query. |
 | `pgotlp_event_runs_total` | counter | `{run}` | `query`, `database`, `outcome` | Event query runs by outcome (ok, error, timeout, skipped, capped, denied). |
