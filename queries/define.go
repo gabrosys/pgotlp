@@ -88,14 +88,15 @@ type Definition struct {
 	CacheSeconds    uint64
 	Columns         map[string]Column // one entry per expected result column
 	Labels          []string          // label columns in YAML order
-	Fingerprint     string            // hex sha256 over what shapes the samples and PrimaryOnly, not over intervals or databases
+	Fingerprint     string            // hex sha256 over Namespace, SQL, Predicate, PrimaryOnly and Columns
 	Warnings        []string
 	Disabled        string // non-empty: never planned, with this reason
 	// ReadsSettings: the SQL or the predicate names pg_settings or pg_show_all_settings, so the run skips
 	// the per-transaction limits and pg_settings shows the server's values.
 	ReadsSettings bool
 
-	columnOrder, labelOrder []string // Define sorts the keys of Columns and Labels once, for RowSamples
+	columnOrder []string // the keys of Columns sorted, computed once by Define for RowSamples
+	labelOrder  []int    // the indexes of Labels in key order, computed once by Define for RowSamples
 }
 
 // Options tune Define.
@@ -179,7 +180,7 @@ func Define(key string, q UserQuery, opts Options) Definition {
 
 	def.Fingerprint = def.fingerprint()
 	def.columnOrder = slices.Sorted(maps.Keys(def.Columns))
-	def.labelOrder = slices.Sorted(slices.Values(def.Labels))
+	def.labelOrder = labelOrder(def.Labels)
 
 	return def
 }

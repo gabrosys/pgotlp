@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -125,8 +126,12 @@ func (d *Definition) RowSamples(
 // rowLabels reads the label columns by name, sorted by key. A value that is not valid UTF-8
 // cannot be exported, so it drops the row.
 func (d *Definition) rowLabels(byName map[string]any, maxLength int) ([]Label, DropReason) {
-	var labels []Label
-	for _, name := range d.sortedLabels() {
+	if len(d.Labels) == 0 {
+		return nil, ""
+	}
+	// The queries file's order decides which bad label names the drop.
+	texts := make([]string, len(d.Labels))
+	for i, name := range d.Labels {
 		raw, present := byName[name]
 		if !present {
 			return nil, DropLabel
@@ -138,7 +143,11 @@ func (d *Definition) rowLabels(byName map[string]any, maxLength int) ([]Label, D
 		if len(text) > maxLength {
 			return nil, DropLabelTooLong
 		}
-		labels = append(labels, Label{Key: name, Value: text})
+		texts[i] = text
+	}
+	labels := make([]Label, 0, len(d.Labels))
+	for _, i := range d.sortedLabels() {
+		labels = append(labels, Label{Key: d.Labels[i], Value: texts[i]})
 	}
 
 	return labels, ""
@@ -152,12 +161,23 @@ func (d *Definition) sortedColumns() []string {
 	return slices.Sorted(maps.Keys(d.Columns))
 }
 
-// sortedLabels returns Labels sorted, computed once by Define unless d was built or changed without it.
-func (d *Definition) sortedLabels() []string {
+// sortedLabels returns the indexes of Labels in key order, computed once by Define unless d was built or changed
+// without it.
+func (d *Definition) sortedLabels() []int {
 	if len(d.labelOrder) == len(d.Labels) {
 		return d.labelOrder
 	}
-	return slices.Sorted(slices.Values(d.Labels))
+	return labelOrder(d.Labels)
+}
+
+// labelOrder returns the indexes of labels in key order.
+func labelOrder(labels []string) []int {
+	order := make([]int, len(labels))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return strings.Compare(labels[a], labels[b]) })
+	return order
 }
 
 func columnValue(column Column, raw any) (float64, bool) {
