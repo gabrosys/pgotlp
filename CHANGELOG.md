@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/gabrosys/pgotlp/compare/v0.2.1...v0.2.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **deps:** update all dependencies ([#6](https://github.com/gabrosys/pgotlp/issues/6)) ([9a0bab8](https://github.com/gabrosys/pgotlp/commit/9a0bab8a4b25102d47d9be464dc80144a3def93f))
+
 ## [0.2.1](https://github.com/gabrosys/pgotlp/compare/v0.2.0...v0.2.1) (2026-12-10)
 
 
