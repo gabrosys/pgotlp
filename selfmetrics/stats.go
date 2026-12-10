@@ -27,8 +27,6 @@ const (
 // errorTypeRejected is the error.type of data points the backend rejected.
 const errorTypeRejected = "rejected"
 
-type queryDB struct{ query, database string }
-
 // QueryDatabase is a query planned on a database.
 type QueryDatabase struct{ Query, Database string }
 
@@ -67,10 +65,10 @@ type Stats struct {
 	mu sync.RWMutex
 
 	runs        map[runKey]int64
-	lastDur     map[queryDB]float64
-	lastSuccess map[queryDB]float64
+	lastDur     map[QueryDatabase]float64
+	lastSuccess map[QueryDatabase]float64
 	interval    map[string]float64
-	capped      map[queryDB]int64
+	capped      map[QueryDatabase]int64
 	dropped     map[dropKey]int64
 	series      int
 	seriesSet   bool
@@ -85,10 +83,10 @@ type Stats struct {
 	configSet  bool
 
 	eventRuns        map[runKey]int64
-	eventLastSuccess map[queryDB]float64
-	eventRecords     map[queryDB]int64
+	eventLastSuccess map[QueryDatabase]float64
+	eventRecords     map[QueryDatabase]int64
 	eventDropped     map[dropKey]int64
-	eventUnkept      map[queryDB]int64
+	eventUnkept      map[QueryDatabase]int64
 	eventKeep        map[QueryDatabase]bool // the pairs of the last RetainEvents; nil before the first
 
 	exports       map[Outcome]int64
@@ -99,7 +97,7 @@ type Stats struct {
 
 	eventQueueBytes   int64
 	eventQueueSet     bool
-	logsExported      map[pointKey]int64
+	eventExported     map[pointKey]int64
 	lastEventExportOK float64
 	lastEventExportOn bool
 
@@ -121,10 +119,10 @@ type Stats struct {
 func NewStats() *Stats {
 	return &Stats{
 		runs:        map[runKey]int64{},
-		lastDur:     map[queryDB]float64{},
-		lastSuccess: map[queryDB]float64{},
+		lastDur:     map[QueryDatabase]float64{},
+		lastSuccess: map[QueryDatabase]float64{},
 		interval:    map[string]float64{},
-		capped:      map[queryDB]int64{},
+		capped:      map[QueryDatabase]int64{},
 		dropped:     map[dropKey]int64{},
 		loads:       map[loadKey]int64{},
 		dups:        map[string]int64{},
@@ -132,12 +130,12 @@ func NewStats() *Stats {
 		exports:     map[Outcome]int64{},
 
 		eventRuns:        map[runKey]int64{},
-		eventLastSuccess: map[queryDB]float64{},
-		eventRecords:     map[queryDB]int64{},
+		eventLastSuccess: map[QueryDatabase]float64{},
+		eventRecords:     map[QueryDatabase]int64{},
 		eventDropped:     map[dropKey]int64{},
-		eventUnkept:      map[queryDB]int64{},
+		eventUnkept:      map[QueryDatabase]int64{},
 		exported:         map[pointKey]int64{},
-		logsExported:     map[pointKey]int64{},
+		eventExported:    map[pointKey]int64{},
 
 		logLines:    map[string]int64{},
 		logDropped:  map[string]int64{},
@@ -158,7 +156,7 @@ func (s *Stats) QueryRun(query, database string, o Outcome, d time.Duration, at 
 	if o == OutcomeSkipped {
 		return
 	}
-	k := queryDB{query, database}
+	k := QueryDatabase{query, database}
 	s.lastDur[k] = seconds(d)
 	if o == OutcomeOK {
 		s.lastSuccess[k] = timestamp(at)
@@ -172,7 +170,7 @@ func (s *Stats) QueryRun(query, database string, o Outcome, d time.Duration, at 
 func (s *Stats) QueryCapped(query, database string, wouldBe int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.capped[queryDB{query, database}] = int64(wouldBe)
+	s.capped[QueryDatabase{query, database}] = int64(wouldBe)
 }
 
 // SeriesDropped adds n to the series dropped from a query for a reason.
@@ -266,7 +264,7 @@ func addExported(m map[pointKey]int64, r ExportRecord) (accepted bool) {
 func (s *Stats) EventExport(r ExportRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if addExported(s.logsExported, r) {
+	if addExported(s.eventExported, r) {
 		s.lastEventExportOK, s.lastEventExportOn = timestamp(r.At), true
 	}
 }
@@ -282,7 +280,7 @@ func (s *Stats) EventQueueBytes(n int) {
 func (s *Stats) RetainEventEndpoint(componentType, address string, port int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	maps.DeleteFunc(s.logsExported, func(k pointKey, _ int64) bool {
+	maps.DeleteFunc(s.eventExported, func(k pointKey, _ int64) bool {
 		return k.componentType != componentType || k.address != address || k.port != port
 	})
 }
@@ -291,7 +289,7 @@ func (s *Stats) RetainEventEndpoint(componentType, address string, port int) {
 func (s *Stats) DropEventExport() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	clear(s.logsExported)
+	clear(s.eventExported)
 	s.eventQueueSet, s.lastEventExportOn = false, false
 }
 
@@ -377,9 +375,9 @@ func (s *Stats) Retain(keep map[QueryDatabase]bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	maps.DeleteFunc(s.runs, func(k runKey, _ int64) bool { return gone(k.query, k.database) })
-	maps.DeleteFunc(s.lastDur, func(k queryDB, _ float64) bool { return gone(k.query, k.database) })
-	maps.DeleteFunc(s.lastSuccess, func(k queryDB, _ float64) bool { return gone(k.query, k.database) })
-	maps.DeleteFunc(s.capped, func(k queryDB, _ int64) bool { return gone(k.query, k.database) })
+	maps.DeleteFunc(s.lastDur, func(k QueryDatabase, _ float64) bool { return !keep[k] })
+	maps.DeleteFunc(s.lastSuccess, func(k QueryDatabase, _ float64) bool { return !keep[k] })
+	maps.DeleteFunc(s.capped, func(k QueryDatabase, _ int64) bool { return !keep[k] })
 	maps.DeleteFunc(s.dropped, func(k dropKey, _ int64) bool { return gone(k.query, k.database) })
 	maps.DeleteFunc(s.interval, func(query string, _ float64) bool { return !planned[query] })
 }
@@ -390,7 +388,7 @@ func (s *Stats) EventRun(query, database string, o Outcome, at time.Time) {
 	defer s.mu.Unlock()
 	s.eventRuns[runKey{query, database, o}]++
 	if o == OutcomeOK {
-		s.eventLastSuccess[queryDB{query, database}] = timestamp(at)
+		s.eventLastSuccess[QueryDatabase{query, database}] = timestamp(at)
 	}
 }
 
@@ -398,7 +396,7 @@ func (s *Stats) EventRun(query, database string, o Outcome, at time.Time) {
 func (s *Stats) EventRecords(query, database string, n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.eventRecords[queryDB{query, database}] += int64(n)
+	s.eventRecords[QueryDatabase{query, database}] += int64(n)
 }
 
 // EventDropped adds n to the rows or records of an event query dropped for a reason, unless the last
@@ -416,7 +414,7 @@ func (s *Stats) EventDropped(query, database, reason string, n int) {
 func (s *Stats) EventOverlapUnkept(query, database string, n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.eventUnkept[queryDB{query, database}] += int64(n)
+	s.eventUnkept[QueryDatabase{query, database}] += int64(n)
 }
 
 // RetainEvents drops the series of every event query and database not in keep.
@@ -430,10 +428,10 @@ func (s *Stats) RetainEvents(keep map[QueryDatabase]bool) {
 	defer s.mu.Unlock()
 	s.eventKeep = keep
 	maps.DeleteFunc(s.eventRuns, func(k runKey, _ int64) bool { return gone(k.query, k.database) })
-	maps.DeleteFunc(s.eventLastSuccess, func(k queryDB, _ float64) bool { return gone(k.query, k.database) })
-	maps.DeleteFunc(s.eventRecords, func(k queryDB, _ int64) bool { return gone(k.query, k.database) })
+	maps.DeleteFunc(s.eventLastSuccess, func(k QueryDatabase, _ float64) bool { return !keep[k] })
+	maps.DeleteFunc(s.eventRecords, func(k QueryDatabase, _ int64) bool { return !keep[k] })
 	maps.DeleteFunc(s.eventDropped, func(k dropKey, _ int64) bool { return gone(k.query, k.database) })
-	maps.DeleteFunc(s.eventUnkept, func(k queryDB, _ int64) bool { return gone(k.query, k.database) })
+	maps.DeleteFunc(s.eventUnkept, func(k QueryDatabase, _ int64) bool { return !keep[k] })
 }
 
 // RetainSources drops the load and duplicate series of every source not in keep.
@@ -493,8 +491,8 @@ func exportAttributes(r ExportRecord) []attribute.KeyValue {
 // points returns the current points of the catalogue metric called name. The caller holds s.mu.
 func (s *Stats) points(name string) ([]point, bool) {
 	var out []point
-	qd := func(k queryDB) []attribute.KeyValue {
-		return []attribute.KeyValue{attribute.String("query", k.query), attribute.String("database", k.database)}
+	qd := func(k QueryDatabase) []attribute.KeyValue {
+		return []attribute.KeyValue{attribute.String("query", k.Query), attribute.String("database", k.Database)}
 	}
 	switch name {
 	case "pgotlp_query_runs_total":
@@ -599,7 +597,7 @@ func (s *Stats) points(name string) ([]point, bool) {
 			out = append(out, point{value: float64(s.eventQueueBytes)})
 		}
 	case "otel.sdk.exporter.log.exported":
-		for k, v := range s.logsExported {
+		for k, v := range s.eventExported {
 			out = append(out, point{float64(v), exportAttrs(k.errorType, k.componentType, componentEvents, k.address, k.port)})
 		}
 		for k, v := range s.logExported {
