@@ -310,6 +310,8 @@ q:
 		Entry("no relation", "SELECT 1", "", false),
 		Entry("a longer identifier", "SELECT my_pg_settings FROM t", "", false),
 		Entry("another schema", "SELECT * FROM other.pg_settings", "", false),
+		Entry("a quoted pg_catalog", `SELECT * FROM "pg_catalog".pg_settings`, "", true),
+		Entry("a quoted schema of another case", `SELECT * FROM "PG_CATALOG".pg_settings`, "", false),
 		Entry("current_setting", "SELECT current_setting('jit')", "", false),
 		Entry("a line comment", "SELECT 1 -- pg_settings", "", false),
 		Entry("a block comment", "SELECT /* pg_settings */ 1", "", false),
