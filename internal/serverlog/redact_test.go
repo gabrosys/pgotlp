@@ -52,6 +52,15 @@ var _ = Describe("Redaction", func() {
 		},
 		{`connection "host=h password=''" failed; user "bob"`, `connection "host=h password=xxxxx" failed; user "bob"`},
 		{`unterminated quoted string at or near "'password=''my secret"`, `unterminated quoted string at or near "'password=xxxxx`},
+		{`ALTER ROLE r PASSWORD 'a\'b c' LOGIN`, `ALTER ROLE r PASSWORD xxxxx LOGIN`},
+		{
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h password=ab''cd dbname=d' PUBLICATION p`,
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h password=xxxxx dbname=d' PUBLICATION p`,
+		},
+		{
+			`parameter "primary_conninfo" changed to "host=h password=ab'cd user=u"`,
+			`parameter "primary_conninfo" changed to "host=h password=xxxxx user=u"`,
+		},
 	}
 
 	It("runs in linear time", func() {

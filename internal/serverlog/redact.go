@@ -59,7 +59,8 @@ func literalEnd(s string, i int) int {
 	}
 	switch c := s[i]; {
 	case c == '\'':
-		return quotedEnd(s, i+1, false)
+		// With standard_conforming_strings off a backslash escapes a quote: take the later end of both readings.
+		return max(quotedEnd(s, i+1, false), quotedEnd(s, i+1, true))
 	case (c == 'E' || c == 'e') && i+1 < len(s) && s[i+1] == '\'':
 		return quotedEnd(s, i+2, true)
 	case (c == 'U' || c == 'u') && strings.HasPrefix(s[i+1:], "&'"):
@@ -100,7 +101,8 @@ func quotedEnd(s string, i int, backslash bool) int {
 }
 
 // connValueEnd returns the end of the connection string value at s[i:]: '...' with backslash escapes, the same
-// with doubled quotes when the connection string is itself an SQL literal, or the bytes up to whitespace or a quote.
+// with doubled quotes when the connection string is itself an SQL literal, or the bytes up to whitespace or a quote
+// that can close an SQL literal: one followed by the end of s, whitespace, ')', ',' or ';'.
 // A value that starts with two quotes is just those quotes, an empty value, when a lone quote comes before the
 // closing pair, or when the end of s does and whitespace, a double quote or the end of s follows them.
 func connValueEnd(s string, i int) int {
@@ -122,7 +124,9 @@ func connValueEnd(s string, i int) int {
 			return j + len(quote)
 		case quote == "''" && s[j] == '\'':
 			return i + 2 // the SQL literal ends first
-		case quote == "" && (isSpace(s[j]) || s[j] == '\''):
+		case quote == "" && strings.HasPrefix(s[j:], "''"):
+			j++ // a quote doubled in an SQL literal
+		case quote == "" && (isSpace(s[j]) || s[j] == '\'' && closesLiteral(s, j+1)):
 			return j
 		}
 	}
@@ -130,6 +134,11 @@ func connValueEnd(s string, i int) int {
 		return i + 2
 	}
 	return len(s) // unterminated
+}
+
+// closesLiteral reports whether s[i:] can follow the quote that closes an SQL literal.
+func closesLiteral(s string, i int) bool {
+	return i == len(s) || isSpace(s[i]) || strings.IndexByte("),;", s[i]) >= 0
 }
 
 // skipComments returns the index after the whitespace and SQL comments at s[i:].
