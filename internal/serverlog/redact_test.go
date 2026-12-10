@@ -84,10 +84,16 @@ var _ = Describe("Redaction", func() {
 		{`postgresql://u@h/d postgresql://h:5432/d postgresql://u:@h`, `postgresql://u@h/d postgresql://h:5432/d postgresql://u:@h`},
 		{`CONNECTION 'postgresql://h:5432' PUBLICATION p, 'a@b'`, `CONNECTION 'postgresql://h:5432' PUBLICATION p, 'a@b'`},
 		{`postgresql://h:5432 password=pw`, `postgresql://h:5432 password=xxxxx`},
+		{`postgresql://h postgresql://u:pw@h/d`, `postgresql://h postgresql://u:xxxxx@h/d`},
+		{
+			"-- was postgresql://old\nALTER SUBSCRIPTION s CONNECTION 'postgresql://u:pw@new/d'",
+			"-- was postgresql://old\nALTER SUBSCRIPTION s CONNECTION 'postgresql://u:xxxxx@new/d'",
+		},
+		{`password /* postgresql://u:pw@h/d */ x`, `password /* postgresql://u:xxxxx@h/d */ x`},
 	}
 
 	It("runs in linear time", func() {
-		for _, unit := range []string{"password\n-- ", "password /* ", "password = '", "password=''x", "postgres://:"} {
+		for _, unit := range []string{"password\n-- ", "password /* ", "password = '", "password=''x", "postgres://:", "password /* postgres://:"} {
 			in := strings.Repeat(unit, (1<<20)/len(unit))
 			start := time.Now()
 			_, err := serverlog.NewRecord(serverlog.Entry{"message": in}, time.Unix(0, 0))
