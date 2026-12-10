@@ -66,13 +66,38 @@ type replanner struct {
 	eventSensitive map[string]bool         // sensitive, for the event queries
 
 	windows events.Windows // the window state of each planned event job
+
+	read sources.ReadFile // reads each file once during a reload, and with cfg outside one
 }
 
 func newReplanner(
 	cfg Config, reserved []string, builtin queries.UserQueries, stats *selfmetrics.Stats, store *snapshot.Store, errs, eventErrs *errorLog,
 	update func(planner.Plan),
 ) *replanner {
-	return &replanner{cfg: cfg, reserved: reserved, builtin: builtin, stats: stats, store: store, errs: errs, eventErrs: eventErrs, update: update}
+	return &replanner{
+		cfg: cfg, reserved: reserved, builtin: builtin, stats: stats, store: store, errs: errs, eventErrs: eventErrs, update: update,
+		read: cfg.ReadFile,
+	}
+}
+
+// readFile reads name with read; the loaders and the exporters read through it.
+func (r *replanner) readFile(name string) ([]byte, error) { return r.read(name) }
+
+// readOnce returns read with the first result for each file kept.
+func readOnce(read sources.ReadFile) sources.ReadFile {
+	type result struct {
+		data []byte
+		err  error
+	}
+	seen := make(map[string]result)
+	return func(name string) ([]byte, error) {
+		if res, ok := seen[name]; ok {
+			return res.data, res.err
+		}
+		data, err := read(name)
+		seen[name] = result{data, err}
+		return data, err
+	}
 }
 
 // reload reads the settings, digests them with the sources and the exporter files, and reads the resource.
@@ -81,9 +106,12 @@ func newReplanner(
 // On error nothing in force changes, except that ErrNoConfiguration stops everything; a not-ready input
 // (ErrNotReady) also leaves the digest and the load counts alone.
 func (e *engine) reload(ctx context.Context) error {
-	r, read := e.plan, e.cfg.ReadFile
+	r := e.plan
+	// Each file is read once, so the load uses the bytes in the digest and a later change triggers another reload.
+	r.read = readOnce(e.cfg.ReadFile)
+	defer func() { r.read = e.cfg.ReadFile }()
+	read := r.read
 
-	// The settings and each file enter the digest before they are read, so a change during the load triggers another one.
 	h := sha256.New()
 	s, data, err := e.cfg.Settings()
 	addSettings(h, data, err)
@@ -139,15 +167,15 @@ func (e *engine) reload(ctx context.Context) error {
 
 // load loads the sources of s, defines the queries, applies, commits and replans in place of cur.
 func (e *engine) load(ctx context.Context, s settings.Settings, cur *configuration, exporterDigest string, res *resource.Resource) error {
-	r, read := e.plan, e.cfg.ReadFile
+	r := e.plan
 	logger := logctx.From(ctx)
 	if r.loader == nil {
-		r.loader = sources.NewLoader(read, s.Sources, r.cfg.Sensitive, r.builtin)
+		r.loader = sources.NewLoader(r.readFile, s.Sources, r.cfg.Sensitive, r.builtin)
 	} else {
 		r.loader.SetFiles(s.Sources)
 	}
 	if r.events == nil {
-		r.events = sources.NewEventLoader(read, eventSources(s), r.cfg.Sensitive)
+		r.events = sources.NewEventLoader(r.readFile, eventSources(s), r.cfg.Sensitive)
 	} else {
 		r.events.SetFiles(eventSources(s))
 	}

@@ -516,7 +516,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 	var exp *export.Exporter
 	if rebuild || prev.settings.Exporter != s.Exporter {
 		var err error
-		if exp, err = newExporter(ctx, s.Exporter, e.cfg.ReadFile); err != nil {
+		if exp, err = newExporter(ctx, s.Exporter, e.plan.readFile); err != nil {
 			return fmt.Errorf("create the exporter: %w", err)
 		}
 		// exp is still set when apply fails or panics before the export loop takes it.
@@ -529,7 +529,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 	var logExp *export.LogExporter
 	if s.Events != nil && (e.events.Load() == nil || rebuild || eventExport(prev.settings) != eventExport(s)) {
 		var err error
-		if logExp, err = newEventsExporter(ctx, s, e.cfg.ReadFile); err != nil {
+		if logExp, err = newEventsExporter(ctx, s, e.plan.readFile); err != nil {
 			return fmt.Errorf("create the events exporter: %w", err)
 		}
 		// logExp is still set when apply fails or panics before the events export loop takes it.
@@ -548,7 +548,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 			return fmt.Errorf("compile the logs rules: %w", err)
 		}
 		if e.logs.Load() == nil || rebuild || logsExport(prev.settings) != logsExport(s) {
-			if logsExp, err = newLogsExporter(ctx, s, e.cfg.ReadFile); err != nil {
+			if logsExp, err = newLogsExporter(ctx, s, e.plan.readFile); err != nil {
 				return fmt.Errorf("create the logs exporter: %w", err)
 			}
 			// logsExp is still set only when a panic stops apply before the logs export loop takes it.
