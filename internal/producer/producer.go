@@ -96,7 +96,7 @@ func (p *Snapshot) Produce(ctx context.Context) ([]metricdata.ScopeMetrics, erro
 		all = append(all, pt)
 	}
 	for _, pt := range points {
-		if _, dup := extraIDs[queries.SeriesID(pt.Metric, pt.Labels)]; dup {
+		if _, dup := extraIDs[pt.ID]; dup {
 			drop(pt.Key, queries.DropDuplicate, 1)
 
 			continue
