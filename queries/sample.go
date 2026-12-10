@@ -6,7 +6,6 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"sort"
 	"time"
 	"unicode/utf8"
 )
@@ -87,7 +86,7 @@ func (d *Definition) RowSamples(
 		return nil, dropped
 	}
 
-	for _, name := range slices.Sorted(maps.Keys(d.Columns)) {
+	for _, name := range d.sortedColumns() {
 		column := d.Columns[name]
 		if column.Role != RoleValue {
 			continue
@@ -127,7 +126,7 @@ func (d *Definition) RowSamples(
 // cannot be exported, so it drops the row.
 func (d *Definition) rowLabels(byName map[string]any, maxLength int) ([]Label, DropReason) {
 	var labels []Label
-	for _, name := range d.Labels {
+	for _, name := range d.sortedLabels() {
 		raw, present := byName[name]
 		if !present {
 			return nil, DropLabel
@@ -141,9 +140,24 @@ func (d *Definition) rowLabels(byName map[string]any, maxLength int) ([]Label, D
 		}
 		labels = append(labels, Label{Key: name, Value: text})
 	}
-	sort.Slice(labels, func(i, j int) bool { return labels[i].Key < labels[j].Key })
 
 	return labels, ""
+}
+
+// sortedColumns returns the keys of Columns sorted, computed once by Define unless d was built or changed without it.
+func (d *Definition) sortedColumns() []string {
+	if len(d.columnOrder) == len(d.Columns) {
+		return d.columnOrder
+	}
+	return slices.Sorted(maps.Keys(d.Columns))
+}
+
+// sortedLabels returns Labels sorted, computed once by Define unless d was built or changed without it.
+func (d *Definition) sortedLabels() []string {
+	if len(d.labelOrder) == len(d.Labels) {
+		return d.labelOrder
+	}
+	return slices.Sorted(slices.Values(d.Labels))
 }
 
 func columnValue(column Column, raw any) (float64, bool) {

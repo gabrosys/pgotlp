@@ -92,6 +92,8 @@ type Definition struct {
 	// ReadsSettings: the SQL or the predicate names pg_settings or pg_show_all_settings, so the run skips
 	// the per-transaction limits and pg_settings shows the server's values.
 	ReadsSettings bool
+
+	columnOrder, labelOrder []string // Define sorts the keys of Columns and Labels once, for RowSamples
 }
 
 // Options tune Define.
@@ -174,6 +176,8 @@ func Define(key string, q UserQuery, opts Options) Definition {
 	}
 
 	def.Fingerprint = def.fingerprint()
+	def.columnOrder = slices.Sorted(maps.Keys(def.Columns))
+	def.labelOrder = slices.Sorted(slices.Values(def.Labels))
 
 	return def
 }
