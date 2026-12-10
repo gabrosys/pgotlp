@@ -2,7 +2,9 @@ package producer_test
 
 import (
 	"context"
+	"log/slog"
 	"math"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -13,6 +15,8 @@ import (
 	"github.com/gabrosys/pgotlp/export"
 	"github.com/gabrosys/pgotlp/internal/clock"
 	"github.com/gabrosys/pgotlp/internal/clock/clocktest"
+	"github.com/gabrosys/pgotlp/internal/logctx"
+	"github.com/gabrosys/pgotlp/internal/logtest"
 	"github.com/gabrosys/pgotlp/internal/producer"
 	"github.com/gabrosys/pgotlp/internal/snapshot"
 	"github.com/gabrosys/pgotlp/internal/version"
@@ -339,6 +343,46 @@ var _ = Describe("Producer", func() {
 			produce()
 
 			Expect(calls).To(Equal(2))
+		})
+
+		It("skips the samples of an extra still running at the deadline and starts no other call until it returns", func() {
+			put("q", queries.Sample{Metric: "g", Kind: queries.KindGauge, Value: 1})
+			release := make(chan struct{})
+			var calls atomic.Int32
+			prod = withExtra(func() []queries.Sample {
+				if calls.Add(1) == 1 {
+					<-release
+				}
+				return []queries.Sample{pgWAL("a", 1)}
+			})
+			rec, logger := logtest.NewAt(slog.LevelInfo)
+			names := func(timeout time.Duration) []string {
+				ctx, cancel := context.WithTimeout(logctx.Into(context.Background(), logger), timeout)
+				defer cancel()
+				sms, err := prod.Produce(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				var out []string
+				for _, sm := range sms {
+					for _, m := range sm.Metrics {
+						out = append(out, m.Name)
+					}
+				}
+				return out
+			}
+
+			start := time.Now()
+			Expect(names(50 * time.Millisecond)).To(Equal([]string{"g"}))
+			Expect(names(50 * time.Millisecond)).To(Equal([]string{"g"}))
+			Expect(time.Since(start)).To(BeNumerically("<", time.Second))
+			Expect(calls.Load()).To(Equal(int32(1)))
+
+			close(release)
+			Eventually(func() []string { return names(time.Second) }).Should(ConsistOf("pg_wal", "g"))
+			Expect(calls.Load()).To(BeNumerically(">=", 2))
+			Expect(rec.Lines()).To(Equal([]string{
+				`level=WARN msg="extra samples skipped" reason="Extra still running at the export deadline"`,
+				`level=INFO msg="extra samples in time again"`,
+			}))
 		})
 
 		It("drops only extra's samples when it panics", func() {

@@ -206,6 +206,19 @@ var _ = Describe("Options.Extra", func() {
 		h.advance(h.has("up", map[string]string{"instance": "mem"}, 0))
 	})
 
+	It("keeps exporting and stops while Extra blocks", func() {
+		release := make(chan struct{})
+		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), httpFiles()) }, primary,
+			runOptions{extra: func(engine.Round) []queries.Sample { <-release; return nil }})
+		DeferCleanup(func() { close(release) })
+		h.advance(func() bool { return len(h.requests()) >= 2 })
+		Expect(h.logged("extra samples skipped")).To(Equal(1))
+
+		start := time.Now()
+		h.stopEngine()
+		Expect(time.Since(start)).To(BeNumerically("<", 7*time.Second))
+	})
+
 	It("keeps running and logs once when Extra panics", func() {
 		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), httpFiles()) }, primary,
 			runOptions{extra: func(engine.Round) []queries.Sample { panic("extra broke") }})

@@ -14,7 +14,7 @@ Tests come first for every behaviour. They use Ginkgo and Gomega, except the fuz
 - settings parsing and validation, including a missing `postgres.user` and the metric name with and without `metricPrefix`;
 - reload, through an in-memory `engine.Config` with no file and no watch backend: a metric and an event reach `test/otlptest`, and a change through its `Watch` callback reloads;
 - the server log reader on a temporary directory: positions at start and for new files, rename, truncation, removal, the newest `maxFiles`, partial lines, each cap, a full queue that pauses reading, each selection rule key, `include` and `exclude` together, redaction, `dropFields`, the severity and attribute mapping, and invalid UTF-8;
-- `Options.Logger` nil and non-nil; `Options.Resource` on every metric and event, rebuilt in place when its attributes change and left alone when they don't; `Options.Extra` exported in the same batch as the query samples, capped by `maxSeriesTotal`, and recovered when it panics.
+- `Options.Logger` nil and non-nil; `Options.Resource` on every metric and event, rebuilt in place when its attributes change and left alone when they don't; `Options.Extra` exported in the same batch as the query samples, capped by `maxSeriesTotal`, recovered when it panics, and skipped while a call outlasts the tick's deadline.
 
 The queries parser is also fuzzed (`queries/fuzz_test.go`).
 
