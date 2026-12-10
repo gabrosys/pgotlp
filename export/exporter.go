@@ -239,8 +239,6 @@ func (e *Exporter) initHTTP(ctx context.Context, m material) error {
 			Enabled: true, InitialInterval: initial, MaxInterval: maxInterval, MaxElapsedTime: maxElapsed,
 		}),
 		otlpmetrichttp.WithMaxRequestSize(maxRequestHTTP),
-		otlpmetrichttp.WithTemporalitySelector(sdkmetric.CumulativeTemporalitySelector),
-		otlpmetrichttp.WithAggregationSelector(sdkmetric.DefaultAggregationSelector),
 	)
 	if err != nil {
 		e.rt.CloseIdleConnections()
@@ -264,11 +262,6 @@ func (e *Exporter) initGRPC(ctx context.Context, m material) error {
 			Enabled: true, InitialInterval: initial, MaxInterval: maxInterval, MaxElapsedTime: maxElapsed,
 		}),
 		otlpmetricgrpc.WithMaxRequestSize(maxRequestGRPC),
-		otlpmetricgrpc.WithTemporalitySelector(sdkmetric.CumulativeTemporalitySelector),
-		otlpmetricgrpc.WithAggregationSelector(sdkmetric.DefaultAggregationSelector),
-	}
-	if e.s.Compression != "none" {
-		expOpts = append(expOpts, otlpmetricgrpc.WithCompressor(gzip.Name))
 	}
 	exp, err := otlpmetricgrpc.New(ctx, expOpts...)
 	if err != nil {

@@ -13,7 +13,6 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/status"
 
 	"github.com/gabrosys/pgotlp/settings"
@@ -113,9 +112,6 @@ func (e *LogExporter) initGRPC(ctx context.Context, m material) error {
 			Enabled: true, InitialInterval: initial, MaxInterval: maxInterval, MaxElapsedTime: maxElapsed,
 		}),
 		otlploggrpc.WithMaxRequestSize(maxRequestGRPC),
-	}
-	if e.s.Compression != "none" {
-		opts = append(opts, otlploggrpc.WithCompressor(gzip.Name))
 	}
 	exp, err := otlploggrpc.New(ctx, opts...)
 	if err != nil {
