@@ -30,6 +30,7 @@ var _ = Describe("ParseEventQueries", func() {
 		},
 		Entry("no query", `{"k":{"timestampColumn":"ts","interval":"1s","tolerance":"0s"}}`, "k.query: must not be empty"),
 		Entry("no timestampColumn", `{"k":{"query":"q","interval":"1s","tolerance":"0s"}}`, "k.timestampColumn: must not be empty"),
+		Entry("no tolerance", `{"k":{"query":"q","timestampColumn":"ts","interval":"1s"}}`, "k.tolerance: required"),
 		Entry("interval 999ms", `{"k":{"query":"q","timestampColumn":"ts","interval":"999ms","tolerance":"0s"}}`,
 			"k.interval: must be at least 1s, got 999ms"),
 		Entry("tolerance -1s", `{"k":{"query":"q","timestampColumn":"ts","interval":"1s","tolerance":"-1s"}}`,

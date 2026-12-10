@@ -40,6 +40,13 @@ func parseEventQueries(content []byte) (map[string]EventQuery, error) {
 	if err := yaml.Unmarshal(content, &result); err != nil {
 		return nil, fmt.Errorf("parse event queries: %w", err)
 	}
+	// A zero Duration can't tell an absent tolerance from 0s.
+	var given map[string]struct {
+		Tolerance *time.Duration `yaml:"tolerance"`
+	}
+	if err := yaml.Unmarshal(content, &given); err != nil {
+		return nil, fmt.Errorf("parse event queries: %w", err)
+	}
 
 	var errs []error
 	if len(result) > maxEventQueries {
@@ -62,7 +69,9 @@ func parseEventQueries(content []byte) (map[string]EventQuery, error) {
 		if q.Interval < minEventInterval {
 			add("interval: must be at least %s, got %s", minEventInterval, q.Interval)
 		}
-		if q.Tolerance < 0 || q.Tolerance > maxEventTolerance {
+		if given[key].Tolerance == nil {
+			add("tolerance: required")
+		} else if q.Tolerance < 0 || q.Tolerance > maxEventTolerance {
 			add("tolerance: must be from 0s to %s, got %s", maxEventTolerance, q.Tolerance)
 		}
 		if q.Instances != "" && q.Instances != "primary" && q.Instances != "all" {
