@@ -286,6 +286,15 @@ var _ = Describe("Facts rounds", func() {
 		Expect(h.timersArmed()[before : before+3]).To(Equal([]time.Duration{0, time.Second, 2 * time.Second}))
 	})
 
+	It("leave the failure log of a query named facts alone", func() {
+		files := httpFiles()
+		files["/mem/queries.yaml"] = "facts:\n  query: SELECT 1 AS n\n  metrics:\n    - n: {usage: GAUGE}\n"
+		h := run(func(url string) *memConfig { return newMemConfig(fastSettings(url), files) }, primary)
+		h.advanceBy(time.Second, func() bool { return len(h.roundTimes()) >= 5 })
+		Expect(h.loggedAll(`msg="query failed"`, `query=facts`)).To(Equal(1))
+		Expect(h.loggedAll(`msg="query recovered"`, `query=facts`)).To(BeZero())
+	})
+
 	It("keep earlyFactsGap after a round when runs that lose their connection ask for one", func() {
 		h := run(func(url string) *memConfig { return newMemConfig(httpSettings(url), manyFiles()) }, primary)
 		h.advance(func() bool { return len(h.roundTimes()) >= 5 })

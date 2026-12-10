@@ -48,7 +48,7 @@ const (
 	// shutdownTimeout bounds each shutdown step that can block.
 	shutdownTimeout = 5 * time.Second
 
-	// factsQuery names the facts round in errorLog.
+	// factsQuery names the facts round in the log lines of a superuser refusal.
 	factsQuery = "facts"
 )
 
@@ -1056,8 +1056,9 @@ func (e *engine) gatherRound(ctx context.Context, timed bool) {
 		}
 		return
 	}
-	e.setRefused(false)
-	e.errs.Succeeded(logger, factsQuery, s.Postgres.Database)
+	if e.setRefused(false) {
+		logger.Info("query recovered", "query", factsQuery, "database", s.Postgres.Database)
+	}
 	e.factsFailures = 0
 	e.setFactsTimer(s.PlanInterval)
 	if e.factsFailing {
@@ -1098,11 +1099,12 @@ func (e *engine) refuse(ctx context.Context, cur *configuration, checks map[stri
 		case <-e.early:
 		default:
 		}
+		err := fmt.Errorf("%w: %s; no query runs until the role is not a superuser", planner.ErrSuperuser, s.Postgres.User)
+		logger.Error("query failed", "error", err, "query", factsQuery, "database", s.Postgres.Database,
+			"outcome", string(selfmetrics.OutcomeDenied))
 	}
 	e.factsFailures = 0
 	e.setFactsTimer(s.PlanInterval)
-	err := fmt.Errorf("%w: %s; no query runs until the role is not a superuser", planner.ErrSuperuser, s.Postgres.User)
-	e.errs.Failed(logger, factsQuery, s.Postgres.Database, selfmetrics.OutcomeDenied, err, false)
 }
 
 // logChecks logs unreadable live checks when their error appears or changes, and once when they are readable again.
