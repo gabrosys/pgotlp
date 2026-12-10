@@ -2,6 +2,7 @@ package export
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -147,6 +148,8 @@ func (l *Loop) send(ctx context.Context, b *metricdata.ResourceMetrics) {
 			l.failed(errorTypeRejected, func() {
 				logger.Info("export partially rejected", "rejected", rejected, "error", err.Error())
 			})
+		case errors.Is(err, errAnswerUnread):
+			l.failed(answerUnread, func() { logger.Warn("export metrics", "error", err.Error()) })
 		default:
 			rec.Outcome = selfmetrics.OutcomeError
 			rec.ErrorType = errorType

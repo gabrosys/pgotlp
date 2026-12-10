@@ -2,6 +2,7 @@ package export
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"time"
@@ -145,6 +146,8 @@ func (l *EventLoop) send(ctx context.Context, batch []sdklog.Record, keys []self
 		l.failed(errorType, func() {
 			logger.Info(l.stats.name+" export partially rejected", "rejected", rejected, "error", err.Error())
 		})
+	case errors.Is(err, errAnswerUnread):
+		l.failed(answerUnread, func() { logger.Warn("export "+l.stats.name+"s", "error", err.Error()) })
 	case errorType == errorTypeTooLarge && len(batch) > 1:
 		half := (len(batch) + 1) / 2
 		if done, stop = l.send(ctx, batch[:half], keys[:half]); stop {

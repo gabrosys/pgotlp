@@ -450,6 +450,19 @@ var _ = Describe("Loop", func() {
 		Expect(h.value(exported, componentAttrs(srv)...)).To(Equal(float64(3 + pointsOf(partial) - len(partial))))
 	})
 
+	It("counts a request answered 200 with a body that does not decode as ok", func() {
+		srv := newHTTPServer(nil)
+		srv.Respond(otlptest.Response{Body: []byte("not a protobuf message")}, otlptest.Response{Body: []byte("x")})
+		h := newLoopHarness(1)
+		h.use(httpExporter(srv), 10*time.Second, 2)
+		h.start()
+
+		h.stepUntilRequest(srv, 10)
+		Expect(srv.Requests()).To(HaveLen(2))
+		Expect(h.exports("ok")).To(Equal(2.0))
+		Expect(h.exports("error")).To(BeZero())
+	})
+
 	It("exports no otel.sdk.exporter.* series of the previous endpoint", func() {
 		old, cur := newHTTPServer(nil), newHTTPServer(nil)
 		h := newLoopHarness(1)

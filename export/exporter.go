@@ -169,7 +169,8 @@ func (l *link) close() error {
 }
 
 // send runs export under the export timeout and returns the last HTTP status the transport saw,
-// 0 for gRPC or no response. The error of a last attempt with a non-2xx status is an httpStatusError.
+// 0 for gRPC or no response. The error of a last attempt with a non-2xx status is an httpStatusError; one with a
+// 2xx status wraps errAnswerUnread.
 func (l *link) send(ctx context.Context, export func(context.Context) error) (int, error) {
 	// Created before the SDK's own export timeout, so it expires first with context.DeadlineExceeded.
 	ctx, cancel := context.WithTimeout(ctx, l.exportTimeout())
@@ -180,7 +181,10 @@ func (l *link) send(ctx context.Context, export func(context.Context) error) (in
 	if err == nil {
 		return last, nil
 	}
-	if final != 0 && (final < 200 || final > 299) {
+	switch {
+	case final >= 200 && final <= 299:
+		err = fmt.Errorf("%w: %w", errAnswerUnread, err)
+	case final != 0:
 		err = &httpStatusError{code: final, err: err}
 	}
 	return last, fmt.Errorf("otlp export: %w", err)

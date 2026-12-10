@@ -214,6 +214,21 @@ func resourceOf(r otlptest.Request) map[string]string {
 }
 
 var _ = Describe("Events export", func() {
+	It("delivered: takes a 200 whose body does not decode as accepted and sends its records once (http)", func() {
+		srv := newLogServer(settings.ProtocolHTTP)
+		srv.Respond(otlptest.Response{Body: []byte("not a protobuf message")})
+		h := newEventHarness(1)
+		h.use(newEventsExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), 2*time.Second)
+		h.enqueue(emit(h.pipe, 0, 2, 1))
+		h.start()
+
+		h.stepUntilRequests(srv, 1)
+		for range 3 {
+			h.stepIdle(2 * time.Second)
+		}
+		Expect(srv.Requests()).To(HaveLen(1))
+	})
+
 	for _, protocol := range []string{settings.ProtocolHTTP, settings.ProtocolGRPC} {
 		It("record: sends each record with its fields and the metrics' resource and scope ("+protocol+")", func() {
 			srv := newLogServer(protocol)

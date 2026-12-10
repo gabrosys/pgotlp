@@ -18,6 +18,14 @@ const (
 	errorTypeOther    = "_OTHER"
 )
 
+// answerUnread is the failure kind, not an error.type, of an export the collector accepted with an answer that
+// could not be read.
+const answerUnread = "answer_unread"
+
+// errAnswerUnread wraps the error of an export whose last attempt got a 2xx status: the collector took the data,
+// so sending it again would deliver it twice.
+var errAnswerUnread = errors.New("the collector accepted the request but its answer could not be read")
+
 var (
 	// The exporters' partial-success error type is internal, so its message is matched.
 	partialSuccess = regexp.MustCompile(`^OTLP partial success: (?s:.*) \((\d+) (?:metric data points|logs) rejected\)$`)
