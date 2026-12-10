@@ -102,6 +102,8 @@ var _ = Describe("Catalogue", func() {
 
 	It("lists the export metrics once, in an export section after the engine section", func() {
 		text := string(fixture.Read(GinkgoTB(), goldenDir, goldenName))
+		// strings.Index gives -1 for a missing heading, which would pass the order checks.
+		Expect(text).To(And(ContainSubstring("## Engine"), ContainSubstring("## Export")))
 		Expect(strings.Index(text, "## Engine")).To(BeNumerically("<", strings.Index(text, "pgotlp_query_runs_total")))
 		Expect(strings.Count(text, "| `pgotlp_exports_total` |")).To(Equal(1))
 		Expect(strings.Index(text, "## Engine")).To(BeNumerically("<", strings.Index(text, "## Export")))
