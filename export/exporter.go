@@ -176,7 +176,7 @@ func (l *link) close() error {
 // 0 for gRPC or no response. The error of a last attempt with a non-2xx status is an httpStatusError; one with a
 // 2xx status wraps errAnswerUnread.
 func (l *link) send(ctx context.Context, export func(context.Context) error) (int, error) {
-	// Created before the SDK's own export timeout, so it expires first with context.DeadlineExceeded.
+	// Created before the gRPC exporters' own export timeout, so it expires first with context.DeadlineExceeded.
 	ctx, cancel := context.WithTimeout(ctx, l.exportTimeout())
 	defer cancel()
 	a := &attempts{}

@@ -125,7 +125,7 @@ func (l *EventLoop) drain(ctx context.Context) {
 	l.queue.sending.Lock()
 	defer l.queue.sending.Unlock()
 	// The records queued now; later ones wait for the next drain.
-	left := len(l.queue.head())
+	left := l.queue.queued()
 	for left > 0 {
 		batch, keys := l.queue.next(left, l.maxRecords, l.exp.maxRequest())
 		done, stop := l.send(ctx, batch, keys)
@@ -137,9 +137,9 @@ func (l *EventLoop) drain(ctx context.Context) {
 	}
 }
 
-// send exports batch, whose records came from the queries and databases keys, and returns how many leave the queue: all of them once accepted, rejected or
-// refused for good, none on a transient failure, which stops the export. A request the SDK refuses
-// as too large is sent in two halves.
+// send exports batch, whose records came from the queries and databases keys, and returns how many leave the
+// queue: all of them once accepted, rejected or refused for good, and none of a request that fails transiently,
+// which stops the export. A request the SDK refuses as too large is sent in two halves.
 func (l *EventLoop) send(ctx context.Context, batch []sdklog.Record, keys []selfmetrics.QueryDatabase) (done int, stop bool) {
 	logger := logctx.From(ctx)
 	err := l.exp.export(ctx, batch)

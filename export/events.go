@@ -179,11 +179,11 @@ func (q *EventQueue) held() int {
 	return q.bytes + (cap(q.recs)-len(q.recs)+q.sent)*slotSize
 }
 
-// head returns the records queued now, oldest first. A remove invalidates it.
-func (q *EventQueue) head() []EventRecord {
+// queued returns the number of records queued now.
+func (q *EventQueue) queued() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.recs[q.sent:len(q.recs):len(q.recs)]
+	return len(q.recs) - q.sent
 }
 
 // next copies the oldest records that go in one request, out of the n oldest: at most maxRecords, and at least

@@ -25,7 +25,8 @@ const (
 )
 
 // LogExporter wraps otlploghttp or otlploggrpc on its own link, with the settings of the metrics
-// exporter's: retries within one export interval, request caps, no redirect and no environment.
+// exporter's: retries within one export interval, request caps, no redirect, and no OTEL_* variable that changes
+// where or how it sends.
 // It reads its files once; a configuration change builds a new LogExporter.
 type LogExporter struct {
 	link
@@ -165,7 +166,7 @@ func permanent(err error) bool {
 	return !slices.Contains(retryableCodes, s.Code())
 }
 
-// retryableCodes are the gRPC codes the events exporter retries, and OK.
+// retryableCodes are the gRPC codes the events and logs exporters retry.
 var retryableCodes = []codes.Code{
-	codes.OK, codes.Canceled, codes.DeadlineExceeded, codes.Aborted, codes.OutOfRange, codes.Unavailable, codes.DataLoss,
+	codes.Canceled, codes.DeadlineExceeded, codes.Aborted, codes.OutOfRange, codes.Unavailable, codes.DataLoss,
 }
