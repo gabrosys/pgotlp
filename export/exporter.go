@@ -149,7 +149,8 @@ func (l *link) dial(m material, userAgent string) error {
 	if l.s.Compression != "none" {
 		opts = append(opts, grpc.WithDefaultCallOptions(grpc.UseCompressor(gzip.Name)))
 	}
-	conn, err := grpc.NewClient(net.JoinHostPort(l.address, strconv.Itoa(l.port)), opts...)
+	// An explicit scheme, so a host such as unix or passthrough is not read as a resolver.
+	conn, err := grpc.NewClient("dns:///"+net.JoinHostPort(l.address, strconv.Itoa(l.port)), opts...)
 	if err != nil {
 		return fmt.Errorf("create grpc client: %w", err)
 	}
