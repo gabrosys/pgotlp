@@ -249,7 +249,7 @@ var _ = Describe("Exporter", func() {
 
 		It("verifies the server name from tls.serverName and refuses a server below tls.minVersion", func(ctx SpecContext) {
 			cfg := serverTLS(pki.caA)
-			cfg.MaxVersion = tls.VersionTLS12
+			cfg.MaxVersion = tls.VersionTLS12 //nolint:gosec // a TLS 1.2 server, for the tls.minVersion check
 			srv := newHTTPServer(cfg)
 			s := exporterSettings(settings.ProtocolHTTP, srv.URL+"/v1/metrics")
 			s.TLS.CAFile = writeFile(dir, "ca.pem", pki.caA.PEM)
