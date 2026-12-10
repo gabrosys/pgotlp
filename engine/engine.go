@@ -48,7 +48,7 @@ const (
 	// shutdownTimeout bounds each shutdown step that can block.
 	shutdownTimeout = 5 * time.Second
 
-	// factsQuery names the facts round in the log lines of a superuser refusal.
+	// factsQuery names the facts round in the log lines of a superuser refusal and of its end.
 	factsQuery = "facts"
 )
 

@@ -102,7 +102,8 @@ func quotedEnd(s string, i int, backslash bool) int {
 
 // connValueEnd returns the end of the connection string value at s[i:]: '...' with backslash escapes, the same
 // with doubled quotes when the connection string is itself an SQL literal, or the bytes up to whitespace or a quote
-// that can close an SQL literal: one followed by the end of s, whitespace, ')', ',' or ';'.
+// that can close an SQL literal: one followed by the end of s, whitespace, ')', ',' or ';'. A doubled quote inside
+// such a value is part of it.
 // A value that starts with two quotes is just those quotes, an empty value, when a lone quote comes before the
 // closing pair, or when the end of s does and whitespace, a double quote or the end of s follows them.
 func connValueEnd(s string, i int) int {

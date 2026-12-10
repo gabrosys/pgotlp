@@ -202,7 +202,8 @@ type Exporter struct {
 	exp sdkmetric.Exporter
 }
 
-// NewExporter builds the exporter from s and reads its TLS and header files once with read.
+// NewExporter builds the exporter from s and reads its TLS and header files once with read. s.Endpoint must pass
+// settings.CheckEndpoint.
 func NewExporter(ctx context.Context, s settings.Exporter, read sources.ReadFile) (*Exporter, error) {
 	l, m, err := newLink(s, componentHTTP, componentGRPC, read)
 	if err != nil {

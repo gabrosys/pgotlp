@@ -36,7 +36,7 @@ type LogExporter struct {
 }
 
 // NewEventsExporter builds the events exporter from s.EventsExporter, and reads its TLS and header files
-// once with read.
+// once with read. The endpoint must pass settings.CheckEndpoint.
 func NewEventsExporter(ctx context.Context, s settings.Settings, read sources.ReadFile) (*LogExporter, error) {
 	if s.Events == nil {
 		return nil, errors.New("events exporter: no events settings")
@@ -45,7 +45,7 @@ func NewEventsExporter(ctx context.Context, s settings.Settings, read sources.Re
 }
 
 // NewLogsExporter builds the logs exporter from s.LogsExporter, and reads its TLS and header files
-// once with read.
+// once with read. The endpoint must pass settings.CheckEndpoint.
 func NewLogsExporter(ctx context.Context, s settings.Settings, read sources.ReadFile) (*LogExporter, error) {
 	if s.Logs == nil {
 		return nil, errors.New("logs exporter: no logs settings")
