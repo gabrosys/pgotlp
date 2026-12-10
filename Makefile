@@ -9,9 +9,9 @@ GOOS := $(shell $(GO) env GOOS)
 GOARCH := $(shell $(GO) env GOARCH)
 
 # renovate: datasource=github-releases depName=golangci/golangci-lint
-GOLANGCI_LINT_VERSION := v2.15.0
+GOLANGCI_LINT_VERSION := v2.16.0
 # renovate: datasource=go depName=golang.org/x/vuln
-GOVULNCHECK_VERSION := v1.9.0
+GOVULNCHECK_VERSION := v1.11.0
 # v1.7.12 rejects the ubuntu-26.04 runner label, so the workflows stay on ubuntu-24.04.
 # renovate: datasource=go depName=github.com/rhysd/actionlint
 ACTIONLINT_VERSION := v1.7.12

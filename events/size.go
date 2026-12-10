@@ -12,7 +12,7 @@ const (
 	valueCost  = 96  // the slot of each map entry and list element, and its allocation's rounding
 )
 
-// sizeClasses are the allocator's size classes, from SizeClassToSize in Go 1.27.4's internal/runtime/gc/sizeclasses.go.
+// sizeClasses are the allocator's size classes, from SizeClassToSize in Go 1.27.5's internal/runtime/gc/sizeclasses.go.
 var sizeClasses = []int{
 	8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448,
 	480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408, 1536, 1792, 2048, 2304, 2688, 3072, 3200, 3456, 4096,

@@ -24,8 +24,8 @@ What uses the library is not its concern: it reads no environment variable for i
 ## Targets
 
 - PostgreSQL 18 and 19. The integration tests run on the official `postgres` images 18.7 and 19.0, pinned by digest (`Makefile`).
-- Go 1.27.4 (`go.mod`).
-- The OpenTelemetry Go SDK v1.47.0.
+- Go 1.27.5 (`go.mod`).
+- The OpenTelemetry Go SDK v1.48.0.
 - OTLP over `http/protobuf` and gRPC, with or without TLS.
 
 ## Goals

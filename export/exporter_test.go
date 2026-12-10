@@ -249,7 +249,7 @@ var _ = Describe("Exporter", func() {
 
 		It("verifies the server name from tls.serverName and refuses a server below tls.minVersion", func(ctx SpecContext) {
 			cfg := serverTLS(pki.caA)
-			cfg.MaxVersion = tls.VersionTLS12
+			cfg.MaxVersion = tls.VersionTLS12 //nolint:gosec // a TLS 1.2 server, for the tls.minVersion check
 			srv := newHTTPServer(cfg)
 			s := exporterSettings(settings.ProtocolHTTP, srv.URL+"/v1/metrics")
 			s.TLS.CAFile = writeFile(dir, "ca.pem", pki.caA.PEM)
@@ -268,7 +268,8 @@ var _ = Describe("Exporter", func() {
 			srv := newHTTPServer(nil)
 			srv.Respond(otlptest.Response{HTTPStatus: 503, RetryAfter: "1"})
 			s := exporterSettings(settings.ProtocolHTTP, srv.URL+"/v1/metrics")
-			s.Interval = 2 * time.Second
+			// A 2.2s retry budget holds the first wait of at most 1.5s, so a second attempt always runs.
+			s.Interval = 3 * time.Second
 			s.Timeout = 500 * time.Millisecond
 			e := newExporter(s)
 
@@ -281,7 +282,7 @@ var _ = Describe("Exporter", func() {
 			reqs := srv.Requests()
 			Expect(len(reqs)).To(BeNumerically(">=", 2))
 			Expect(reqs[1].Received.Sub(reqs[0].Received)).To(BeNumerically(">=", time.Second))
-			Expect(elapsed).To(BeNumerically("<", 1800*time.Millisecond))
+			Expect(elapsed).To(BeNumerically("<", 2700*time.Millisecond))
 		}, SpecTimeout(10*time.Second))
 
 		It("times out each attempt after exporter.timeout and retries", func(ctx SpecContext) {
@@ -414,17 +415,19 @@ var _ = Describe("Exporter", func() {
 			Expect(srv.Requests()).To(HaveLen(2))
 		}, SpecTimeout(10*time.Second))
 
-		It("bounds the whole export at 0.9 × interval and classifies it as timeout", func(ctx SpecContext) {
+		It("retries Unavailable, stops within 0.9 × interval and classifies it as Unavailable", func(ctx SpecContext) {
 			srv.Respond(otlptest.Response{Code: codes.Unavailable})
-			s.Interval = 500 * time.Millisecond
-			s.Timeout = 100 * time.Millisecond
+			// A 2.2s retry budget holds the first wait of at most 1.5s, so a second attempt always runs.
+			s.Interval = 3 * time.Second
+			s.Timeout = 500 * time.Millisecond
 			e := newExporter(s)
 
 			start := time.Now()
 			err := e.Export(ctx, batch(1, 1))
 
-			expectClass(err, "timeout", 0)
-			Expect(time.Since(start)).To(BeNumerically("<", time.Second))
+			expectClass(err, "Unavailable", 0)
+			Expect(len(srv.Requests())).To(BeNumerically(">=", 2))
+			Expect(time.Since(start)).To(BeNumerically("<", 2700*time.Millisecond))
 		}, SpecTimeout(10*time.Second))
 
 		It("retries Unavailable", func(ctx SpecContext) {
@@ -534,10 +537,10 @@ var _ = Describe("Exporter", func() {
 		Entry("a canceled context", fmt.Errorf("x: %w", context.Canceled), "_OTHER", 0),
 		Entry("a wrapped context deadline", fmt.Errorf("x: %w", context.DeadlineExceeded), "timeout", 0),
 		Entry("a wrapped gRPC status", fmt.Errorf("x: %w", status.Error(codes.Unavailable, "down")), "Unavailable", 0),
-		Entry("a gRPC export that ran out of time while retrying (otlpmetricgrpc v1.47.0 retry.go:113-114)",
+		Entry("a gRPC export that ran out of time while retrying (otlpmetricgrpc v1.48.0 retry.go:118-119)",
 			fmt.Errorf("failed to upload metrics: %w", fmt.Errorf("%w: %w", context.DeadlineExceeded, status.Error(codes.Unavailable, "down"))),
 			"timeout", 0),
-		Entry("a partial success wrapped as the SDK wraps it (otlpmetrichttp v1.47.0 exporter.go:81)",
+		Entry("a partial success wrapped as the SDK wraps it (otlpmetrichttp v1.48.0 exporter.go:81)",
 			fmt.Errorf("failed to upload metrics: %w", errors.New("OTLP partial success: m (7) x (7 metric data points rejected)")),
 			"rejected", 7),
 	)
