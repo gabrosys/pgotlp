@@ -117,8 +117,8 @@ func catalogNames(sql string, match func(string) bool) []string {
 			if end > 0 && sql[end-1] == '"' {
 				// A quoted schema name keeps its case.
 				start = strings.LastIndexByte(sql[:end-1], '"')
-				if start < 0 {
-					continue
+				if start < 0 || start > 0 && sql[start-1] == '"' {
+					continue // a doubled quote inside the name: not pg_catalog
 				}
 				schema = sql[start+1 : end-1]
 			} else {
