@@ -134,13 +134,14 @@ func (l *Loop) tick(ctx context.Context, at time.Time) {
 func (l *Loop) send(ctx context.Context, b *metricdata.ResourceMetrics) {
 	logger := logctx.From(ctx)
 	start := clock.Now()
-	// Past the tick deadline the request is not built, only counted as a timeout.
+	// Past the tick deadline, or after a stop, the request is not built.
 	status, err := 0, ctx.Err()
 	if err == nil {
 		status, err = l.exp.export(ctx, b)
 	}
 	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
-		return // a stop cut the request short
+		l.tickFailed = true // a stop cut the request short: neither a failure nor a recovery
+		return
 	}
 	rec := l.record(selfmetrics.OutcomeOK)
 	rec.Duration = clock.Since(start)
