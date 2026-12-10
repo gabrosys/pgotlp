@@ -645,7 +645,7 @@ var _ = Describe("Scheduler", func() {
 
 		h.cancel()
 		Eventually(sawCancel).Should(BeClosed())
-		Consistently(h.done, 50*time.Millisecond).ShouldNot(Receive())
+		Consistently(h.done, 50*time.Millisecond).ShouldNot(BeClosed())
 
 		close(release)
 		Eventually(h.done).Should(BeClosed())
