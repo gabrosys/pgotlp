@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -46,8 +47,7 @@ type handler struct {
 	r     *Recorder
 	sink  func(string) // when set, gets each line in place of r
 	level slog.Level
-	attrs []slog.Attr
-	group string
+	steps []func(slog.Handler) slog.Handler // the WithAttrs and WithGroup calls, in order
 }
 
 func (h *handler) Enabled(_ context.Context, l slog.Level) bool { return l >= h.level }
@@ -63,9 +63,8 @@ func (h *handler) Handle(ctx context.Context, rec slog.Record) error {
 			return a
 		},
 	})
-	th = th.WithAttrs(h.attrs)
-	if h.group != "" {
-		th = th.WithGroup(h.group)
+	for _, step := range h.steps {
+		th = step(th)
 	}
 	if err := th.Handle(ctx, rec); err != nil {
 		return err //nolint:wrapcheck // the text handler's own error
@@ -82,14 +81,17 @@ func (h *handler) Handle(ctx context.Context, rec slog.Record) error {
 }
 
 func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	c := *h
-	c.attrs = append(append([]slog.Attr(nil), h.attrs...), attrs...)
-	return &c
+	return h.with(func(th slog.Handler) slog.Handler { return th.WithAttrs(attrs) })
 }
 
 func (h *handler) WithGroup(name string) slog.Handler {
+	return h.with(func(th slog.Handler) slog.Handler { return th.WithGroup(name) })
+}
+
+// with returns a copy of h that applies step after h's own.
+func (h *handler) with(step func(slog.Handler) slog.Handler) *handler {
 	c := *h
-	c.group = name
+	c.steps = append(slices.Clone(h.steps), step)
 	return &c
 }
 
