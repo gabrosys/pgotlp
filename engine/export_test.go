@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Masterminds/semver/v3"
+	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -28,6 +29,13 @@ import (
 	"github.com/gabrosys/pgotlp/settings"
 	"github.com/gabrosys/pgotlp/sources"
 )
+
+// SetReadFacts makes the facts round read the facts on its connection with read until restore is called.
+func SetReadFacts(read func(context.Context, *pgx.Conn, string) (planner.Facts, error)) (restore func()) {
+	prev := readFacts
+	readFacts = read
+	return func() { readFacts = prev }
+}
 
 // RunWith is Run with gather in place of the facts round's PostgreSQL queries; nil means those queries.
 func RunWith(ctx context.Context, o Options, gather func(context.Context, settings.Settings) (planner.Facts, error)) error {

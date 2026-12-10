@@ -602,6 +602,21 @@ var _ = Describe("Run on a database it monitors", func() {
 	}, SpecTimeout(time.Minute))
 })
 
+var _ = Describe("Run when reading the facts panics", func() {
+	It("frees its connection slot, so the next rounds connect", func(SpecContext) {
+		var panics atomic.Int32
+		DeferCleanup(engine.SetReadFacts(func(context.Context, *pgx.Conn, string) (planner.Facts, error) {
+			panics.Add(1)
+			panic("facts reader broke")
+		}))
+		f := newFixture(time.Second)
+		// One slot: a round that kept it would leave the next waiting for the whole facts timeout.
+		writeFile(f.config, strings.Replace(f.valid, "postgres:\n", "postgres:\n  maxConnections: 1\n", 1))
+		f.run()
+		Eventually(panics.Load).WithTimeout(15 * time.Second).Should(BeNumerically(">=", 3))
+	}, SpecTimeout(time.Minute))
+})
+
 var _ = Describe("Run when PostgreSQL comes back after an outage", func() {
 	It("reports up 1 within a planning cycle although the runs drove the reconnect backoff up", func(ctx SpecContext) {
 		// The runs on the default database fail every second during the 17s outage: with a 30s cap their

@@ -52,6 +52,9 @@ const (
 	factsQuery = "facts"
 )
 
+// readFacts reads the facts on a connection of the facts round; tests replace it.
+var readFacts = planner.GatherFacts
+
 // errWatchEnded stands for the error of a Watch that returned nil before the engine stopped.
 var errWatchEnded = errors.New("the watch ended before the engine stopped")
 
@@ -1149,8 +1152,8 @@ func (e *engine) gatherFacts(ctx context.Context, s settings.Settings) (planner.
 	if err != nil {
 		return planner.Facts{}, fmt.Errorf("acquire a connection: %w", err)
 	}
-	facts, err := planner.GatherFacts(ctx, conn, e.runner.pool.Guard())
-	release()
+	defer release() // also when readFacts panics: the caller recovers it
+	facts, err := readFacts(ctx, conn, e.runner.pool.Guard())
 	if err != nil {
 		return facts, fmt.Errorf("gather facts: %w", err)
 	}
