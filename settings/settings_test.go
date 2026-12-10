@@ -709,6 +709,19 @@ var _ = Describe("logs validation", func() {
 		}
 	})
 
+	It("reports the rules of a list that is too long", func() {
+		s := withLogs()
+		s.Logs.Include = make([]settings.LogRule, 33)
+		for i := range s.Logs.Include {
+			s.Logs.Include[i] = settings.LogRule{MinSeverity: "WARNING"}
+		}
+		s.Logs.Include[0] = settings.LogRule{Message: "("}
+
+		err := s.Validate()
+		Expect(err).To(MatchError(ContainSubstring("logs.include: must list at most 32 rules")))
+		Expect(err).To(MatchError(ContainSubstring("logs.include[0].message")))
+	})
+
 	It("accepts as minSeverity the levels the selection ranks, in its order", func() {
 		s := withLogs()
 		for _, sev := range serverlog.Severities {

@@ -493,10 +493,10 @@ func (s Settings) validateLogs() []error {
 }
 
 func checkLogRules(field string, rules []LogRule) []error {
-	if len(rules) > maxLogRules {
-		return []error{fmt.Errorf("%s: must list at most %d rules, got %d", field, maxLogRules, len(rules))}
-	}
 	var errs []error
+	if len(rules) > maxLogRules {
+		errs = append(errs, fmt.Errorf("%s: must list at most %d rules, got %d", field, maxLogRules, len(rules)))
+	}
 	for i, r := range rules {
 		key := fmt.Sprintf("%s[%d]", field, i)
 		lists := []struct {
