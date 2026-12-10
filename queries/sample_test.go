@@ -117,6 +117,13 @@ var _ = Describe("RowSamples", func() {
 		Expect(samples[0].Labels).To(Equal([]queries.Label{{Key: "l", Value: "café"}}))
 	})
 
+	It("counts the drop of a row by its first bad label in the queries file's order", func() {
+		def := rowDef("    - z: {usage: LABEL}\n    - a: {usage: LABEL}\n    - v: {usage: GAUGE}\n")
+
+		_, dropped := def.RowSamples([]string{"z", "v"}, []any{strings.Repeat("x", 5), 1.0}, 4)
+		Expect(dropped).To(Equal(map[queries.DropReason]int{queries.DropLabelTooLong: 1}))
+	})
+
 	It("drops the row when a label exceeds maxLabelValueLength", func() {
 		def := rowDef("    - l: {usage: LABEL}\n    - v: {usage: GAUGE}\n")
 		long := strings.Repeat("x", 5)

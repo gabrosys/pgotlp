@@ -19,7 +19,7 @@ import (
 	"github.com/gabrosys/pgotlp/sources"
 )
 
-// material is what NewExporter reads from the files named in the settings.
+// material is what an exporter reads from the files named in the settings.
 type material struct {
 	headers map[string]string
 	roots   *x509.CertPool   // system roots plus the CA file; nil for plaintext

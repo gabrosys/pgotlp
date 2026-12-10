@@ -48,9 +48,12 @@ const (
 	// shutdownTimeout bounds each shutdown step that can block.
 	shutdownTimeout = 5 * time.Second
 
-	// factsQuery names the facts round in errorLog.
+	// factsQuery names the facts round in the log lines of a superuser refusal and of its end.
 	factsQuery = "facts"
 )
+
+// readFacts reads the facts on a connection of the facts round; tests replace it.
+var readFacts = planner.GatherFacts
 
 // errWatchEnded stands for the error of a Watch that returned nil before the engine stopped.
 var errWatchEnded = errors.New("the watch ended before the engine stopped")
@@ -70,13 +73,15 @@ type Options struct {
 	Config Config
 	// Logger receives the engine's records; nil discards them.
 	Logger *slog.Logger
-	// Resource returns the resource of every exported metric and event; nil, or a nil result, means an empty
-	// resource. The engine calls it at start and at every reload, and rebuilds the exporters when its attributes change.
+	// Resource returns the resource of every exported metric, event and server log record; nil, or a nil result,
+	// means an empty resource. The engine calls it at start and at every reload, and rebuilds the exporters when its
+	// attributes change.
 	Resource func() *resource.Resource
 	// Rand seeds the jitter of the scheduler and the export loops; nil means a random seed.
 	Rand *rand.Rand
 	// Extra returns samples exported with each collection once a valid configuration is in force; nil
-	// means none. It runs on the export goroutine; a panic drops its samples for that collection.
+	// means none. A collection waits for it for half the time left before the export deadline. A call that
+	// panics or is still running then drops its samples, and no other call starts until it returns.
 	Extra func(Round) []queries.Sample
 	// Queries load before the queries files, under the source name sources.BuiltinSource; a file can
 	// replace one by its key.
@@ -218,7 +223,7 @@ type readerRun struct {
 	spec   readerSpec
 }
 
-// loopRun is a running export loop.
+// loopRun is a running export loop or server log reader.
 type loopRun struct {
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -252,6 +257,10 @@ type engine struct {
 	mu      sync.Mutex // guards runner and refused, which only the control goroutine writes
 	runner  *runner
 	refused bool // the session role is a superuser: runJob runs nothing
+
+	// seriesMu makes reading the snapshot's series and setting pgotlp_series one step, so concurrent runs can't
+	// leave an older count.
+	seriesMu sync.Mutex
 
 	// The fields below belong to the control goroutine.
 	loop          *loopRun
@@ -332,9 +341,7 @@ func (e *engine) run(ctx context.Context) {
 	schedDone := make(chan struct{})
 	go func() {
 		defer close(schedDone)
-		if err := e.sched.Run(schedCtx); err != nil {
-			logger.Error("run the scheduler", "error", err)
-		}
+		e.sched.Run(schedCtx)
 	}()
 	watchDone := make(chan struct{})
 	go func() {
@@ -427,18 +434,18 @@ func watchKind(err error) int {
 	return 2
 }
 
-// shutdown stops the export loop, the scheduler, the pool, the watch and the meter provider.
+// shutdown stops the export loops, the scheduler, the server log reader and the pool, waits for the watch and
+// shuts the meter provider down.
 func (e *engine) shutdown(ctx context.Context, stopSched context.CancelFunc, schedDone, watchDone <-chan struct{}) {
 	logger := logctx.From(ctx)
 	ctx = context.WithoutCancel(ctx)
 	stopTimer(&e.factsTimer)
 	stopTimer(&e.earlyTimer)
 
-	e.stopLoop()
+	stopRun(&e.loop)
 	stopSched()
 	<-schedDone
-	// After the scheduler, so the last export takes the records of the last runs.
-	stopRun(&e.eventLoop)
+	e.stopEvents()
 	e.stopLogs()
 	if r := e.setRunner(nil); r != nil {
 		r.pool.Close()
@@ -509,10 +516,10 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 	var exp *export.Exporter
 	if rebuild || prev.settings.Exporter != s.Exporter {
 		var err error
-		if exp, err = newExporter(ctx, s.Exporter, e.cfg.ReadFile); err != nil {
+		if exp, err = newExporter(ctx, s.Exporter, e.plan.readFile); err != nil {
 			return fmt.Errorf("create the exporter: %w", err)
 		}
-		// exp is still set only when a panic stops apply before the export loop takes it.
+		// exp is still set when apply fails or panics before the export loop takes it.
 		defer func() {
 			if exp != nil {
 				shutdownExporter(ctx, exp)
@@ -522,10 +529,10 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 	var logExp *export.LogExporter
 	if s.Events != nil && (e.events.Load() == nil || rebuild || eventExport(prev.settings) != eventExport(s)) {
 		var err error
-		if logExp, err = newEventsExporter(ctx, s, e.cfg.ReadFile); err != nil {
+		if logExp, err = newEventsExporter(ctx, s, e.plan.readFile); err != nil {
 			return fmt.Errorf("create the events exporter: %w", err)
 		}
-		// logExp is still set only when a panic stops apply before the events export loop takes it.
+		// logExp is still set when apply fails or panics before the events export loop takes it.
 		defer func() {
 			if logExp != nil {
 				shutdownLogExporter(ctx, logExp, "shut down events exporter")
@@ -541,7 +548,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 			return fmt.Errorf("compile the logs rules: %w", err)
 		}
 		if e.logs.Load() == nil || rebuild || logsExport(prev.settings) != logsExport(s) {
-			if logsExp, err = newLogsExporter(ctx, s, e.cfg.ReadFile); err != nil {
+			if logsExp, err = newLogsExporter(ctx, s, e.plan.readFile); err != nil {
 				return fmt.Errorf("create the logs exporter: %w", err)
 			}
 			// logsExp is still set only when a panic stops apply before the logs export loop takes it.
@@ -647,6 +654,15 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 	})}
 }
 
+// stopEvents stops the events export after its last export, closes its queue and drops its series.
+func (e *engine) stopEvents() {
+	if prev := e.events.Swap(nil); prev != nil {
+		prev.queue.Close()
+	}
+	stopRun(&e.eventLoop)
+	e.stats.DropEventExport()
+}
+
 // stopLogs stops the server log reader, then the logs export loop after one last export.
 func (e *engine) stopLogs() {
 	if e.logReader != nil {
@@ -667,11 +683,7 @@ func (e *engine) stopLogs() {
 func (e *engine) setEvents(ctx context.Context, s settings.Settings, res *resource.Resource, logExp *export.LogExporter) {
 	ev := s.Events
 	if ev == nil {
-		if prev := e.events.Swap(nil); prev != nil {
-			prev.queue.Close()
-		}
-		stopRun(&e.eventLoop)
-		e.stats.DropEventExport()
+		e.stopEvents()
 		return
 	}
 	next := &eventSink{limits: ev.Limits}
@@ -756,10 +768,9 @@ func (e *engine) setRefused(v bool) (was bool) {
 func (e *engine) teardown() {
 	stopTimer(&e.factsTimer)
 	stopTimer(&e.earlyTimer)
-	e.stopLoop()
+	stopRun(&e.loop)
 	e.active.Store(false)
-	e.events.Store(nil)
-	stopRun(&e.eventLoop)
+	e.stopEvents()
 	e.stopLogs()
 	e.round.Store(&Round{Rounds: e.rounds, Failures: e.roundFailures})
 	e.factsFailures = 0
@@ -787,13 +798,10 @@ func PostgresConfig(s settings.Settings) pg.Config {
 
 // startLoop replaces the export loop with one that exports through exp; the old loop shuts its exporter down.
 func (e *engine) startLoop(ctx context.Context, res *resource.Resource, exp *export.Exporter, s settings.Exporter) {
-	e.stopLoop()
+	stopRun(&e.loop)
 	l := export.NewLoop(e.reader, res, e.newRand(), e.stats, exp, s.Interval, s.MaxPointsPerRequest)
 	e.loop = goRun(ctx, "run the export loop", l.Run)
 }
-
-// stopLoop stops the export loop and waits until it has shut its exporters down.
-func (e *engine) stopLoop() { stopRun(&e.loop) }
 
 // goRun runs run in a goroutine until the loopRun it returns is stopped, and logs its error or panic as what.
 func goRun(ctx context.Context, what string, run func(context.Context) error) *loopRun {
@@ -892,7 +900,9 @@ func (e *engine) record(ctx context.Context, res executor.Result) {
 			e.requestFacts()
 		}
 		e.stats.QueryRun(job.Query, job.Database, outcome, res.Duration, res.Started)
+		e.seriesMu.Lock()
 		e.stats.Series(e.store.Series())
+		e.seriesMu.Unlock()
 	})
 }
 
@@ -1056,8 +1066,9 @@ func (e *engine) gatherRound(ctx context.Context, timed bool) {
 		}
 		return
 	}
-	e.setRefused(false)
-	e.errs.Succeeded(logger, factsQuery, s.Postgres.Database)
+	if e.setRefused(false) {
+		logger.Info("query recovered", "query", factsQuery, "database", s.Postgres.Database)
+	}
 	e.factsFailures = 0
 	e.setFactsTimer(s.PlanInterval)
 	if e.factsFailing {
@@ -1083,8 +1094,8 @@ func (e *engine) recordRound(o RoundOutcome, err error, d time.Duration, f plann
 }
 
 // refuse handles a facts round that found a superuser session role: the checks (the superuser one) are
-// exported, then, when the refusal starts, the runner stops running jobs, the
-// plan is empty, the pool is new (the old one closes at once) and an early facts request from a run that
+// exported, then, when the refusal starts, the runner stops running jobs, the plan is empty, the pool is new
+// (the old one refuses new connections at once) and an early facts request from a run that
 // found the role is dropped, since this round answers it. No facts are kept. The next round comes after a
 // planning cycle, with no backoff.
 func (e *engine) refuse(ctx context.Context, cur *configuration, checks map[string]bool) {
@@ -1098,11 +1109,12 @@ func (e *engine) refuse(ctx context.Context, cur *configuration, checks map[stri
 		case <-e.early:
 		default:
 		}
+		err := fmt.Errorf("%w: %s; no query runs until the role is not a superuser", planner.ErrSuperuser, s.Postgres.User)
+		logger.Error("query failed", "error", err, "query", factsQuery, "database", s.Postgres.Database,
+			"outcome", string(selfmetrics.OutcomeDenied))
 	}
 	e.factsFailures = 0
 	e.setFactsTimer(s.PlanInterval)
-	err := fmt.Errorf("%w: %s; no query runs until the role is not a superuser", planner.ErrSuperuser, s.Postgres.User)
-	e.errs.Failed(logger, factsQuery, s.Postgres.Database, selfmetrics.OutcomeDenied, err, false)
 }
 
 // logChecks logs unreadable live checks when their error appears or changes, and once when they are readable again.
@@ -1147,8 +1159,8 @@ func (e *engine) gatherFacts(ctx context.Context, s settings.Settings) (planner.
 	if err != nil {
 		return planner.Facts{}, fmt.Errorf("acquire a connection: %w", err)
 	}
-	facts, err := planner.GatherFacts(ctx, conn, e.runner.pool.Guard())
-	release()
+	defer release() // also when readFacts panics: the caller recovers it
+	facts, err := readFacts(ctx, conn, e.runner.pool.Guard())
 	if err != nil {
 		return facts, fmt.Errorf("gather facts: %w", err)
 	}

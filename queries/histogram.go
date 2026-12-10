@@ -12,9 +12,10 @@ import (
 // typeMaps holds the pgtype.Map values scanArray uses; a Map is not safe for concurrent use.
 var typeMaps = sync.Pool{New: func() any { return pgtype.NewMap() }}
 
-// histogramFrom builds a histogram from the bounds, _bucket, _sum and _count columns. The arrays arrive as text and are parsed with pgtype. It reports false when the bounds or
-// the _bucket column is missing, when either array is NULL, malformed or multi-dimensional, when a
-// bound is NaN, or when a present _sum or _count does not convert. An empty array gives no buckets.
+// histogramFrom builds a histogram from the bounds, _bucket, _sum and _count columns, whose arrays arrive as text.
+// It reports false when the bounds or the _bucket column is missing, when either array is NULL, malformed or
+// multi-dimensional, when a bound is NaN, or when a present _sum or _count does not convert. An empty array gives no
+// buckets.
 func histogramFrom(name string, byName map[string]any) (*Histogram, bool) {
 	rawBounds, ok := byName[name]
 	if !ok {

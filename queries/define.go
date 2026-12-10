@@ -22,6 +22,7 @@ const (
 	KindHistogram
 )
 
+// String returns counter, gauge or histogram, and an empty string for another value.
 func (k Kind) String() string {
 	switch k {
 	case KindCounter:
@@ -46,6 +47,7 @@ const (
 	RoleHistogramPart
 )
 
+// String returns value, label, discard or histogram-part, and an empty string for another value.
 func (r Role) String() string {
 	switch r {
 	case RoleValue:
@@ -86,12 +88,15 @@ type Definition struct {
 	CacheSeconds    uint64
 	Columns         map[string]Column // one entry per expected result column
 	Labels          []string          // label columns in YAML order
-	Fingerprint     string            // hex sha256 over what shapes samples, not over scheduling or placement
+	Fingerprint     string            // hex sha256 over Namespace, SQL, Predicate, PrimaryOnly and Columns
 	Warnings        []string
 	Disabled        string // non-empty: never planned, with this reason
 	// ReadsSettings: the SQL or the predicate names pg_settings or pg_show_all_settings, so the run skips
 	// the per-transaction limits and pg_settings shows the server's values.
 	ReadsSettings bool
+
+	columnOrder []string // the keys of Columns sorted, computed once by Define for RowSamples
+	labelOrder  []int    // the indexes of Labels in key order, computed once by Define for RowSamples
 }
 
 // Options tune Define.
@@ -174,6 +179,8 @@ func Define(key string, q UserQuery, opts Options) Definition {
 	}
 
 	def.Fingerprint = def.fingerprint()
+	def.columnOrder = slices.Sorted(maps.Keys(def.Columns))
+	def.labelOrder = labelOrder(def.Labels)
 
 	return def
 }
@@ -202,10 +209,10 @@ func (d *Definition) addColumns(key string, q UserQuery, sensitive bool) {
 			switch cm.Usage {
 			case UsageDiscard:
 				base.Role = RoleDiscard
-				d.setColumn(base)
+				d.Columns[base.Name] = base
 			case UsageLabel:
 				base.Role = RoleLabel
-				d.setColumn(base)
+				d.Columns[base.Name] = base
 			case UsageCounter:
 				d.setValue(base, metricName, cm.Description, KindCounter)
 			case UsageGauge:
@@ -216,7 +223,7 @@ func (d *Definition) addColumns(key string, q UserQuery, sensitive bool) {
 					part := base
 					part.Name = columnName + suffix
 					part.Role = RoleHistogramPart
-					d.setColumn(part)
+					d.Columns[part.Name] = part
 				}
 			case UsageMappedMetric:
 				base.Mapping = maps.Clone(cm.MetricMapping)
@@ -245,16 +252,12 @@ func (d *Definition) reservedPrefix(reserved []string) string {
 	return ""
 }
 
-func (d *Definition) setColumn(c Column) {
-	d.Columns[c.Name] = c
-}
-
 func (d *Definition) setValue(c Column, metric, description string, kind Kind) {
 	c.Role = RoleValue
 	c.Metric = metric
 	c.Description = description
 	c.Kind = kind
-	d.setColumn(c)
+	d.Columns[c.Name] = c
 }
 
 // labelColumns lists the label columns in YAML order, once each, as they stand after overwrites.

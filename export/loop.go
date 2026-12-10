@@ -2,6 +2,8 @@ package export
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -42,9 +44,12 @@ func NewLoop(reader *sdkmetric.ManualReader, res *resource.Resource, rnd *rand.R
 }
 
 // Run exports after a random offset below one interval and then once per interval, until ctx ends.
-// It then shuts the exporter down.
+// It then shuts the exporter down. An interval that is not positive returns an error at once.
 func (l *Loop) Run(ctx context.Context) error {
 	defer l.shutdown(ctx)
+	if l.interval <= 0 {
+		return fmt.Errorf("metrics export interval %s: must be positive", l.interval)
+	}
 	l.stats.RetainEndpoint(l.exp.ComponentType(), l.exp.address, l.exp.port)
 
 	next := clock.Now().Add(time.Duration(l.rnd.Int64N(int64(l.interval))))
@@ -129,7 +134,15 @@ func (l *Loop) tick(ctx context.Context, at time.Time) {
 func (l *Loop) send(ctx context.Context, b *metricdata.ResourceMetrics) {
 	logger := logctx.From(ctx)
 	start := clock.Now()
-	status, err := l.exp.export(ctx, b)
+	// Past the tick deadline, or after a stop, the request is not built.
+	status, err := 0, ctx.Err()
+	if err == nil {
+		status, err = l.exp.export(ctx, b)
+	}
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+		l.tickFailed = true // a stop cut the request short: neither a failure nor a recovery
+		return
+	}
 	rec := l.record(selfmetrics.OutcomeOK)
 	rec.Duration = clock.Since(start)
 	rec.Points = points(b)
@@ -147,6 +160,8 @@ func (l *Loop) send(ctx context.Context, b *metricdata.ResourceMetrics) {
 			l.failed(errorTypeRejected, func() {
 				logger.Info("export partially rejected", "rejected", rejected, "error", err.Error())
 			})
+		case errors.Is(err, errAnswerUnread):
+			l.failed(answerUnread, func() { logger.Warn("export metrics", "error", err.Error()) })
 		default:
 			rec.Outcome = selfmetrics.OutcomeError
 			rec.ErrorType = errorType

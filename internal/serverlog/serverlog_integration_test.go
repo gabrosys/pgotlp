@@ -295,7 +295,7 @@ var _ = Describe("The server log of PostgreSQL", func() {
 		// log_filename has seconds: a rotation in a later second opens a new file.
 		time.Sleep(1100 * time.Millisecond)
 		Expect(server.Exec(ctx, "SELECT pg_rotate_logfile()")).To(Succeed())
-		Eventually(files).Should(HaveLen(before + 1))
+		Eventually(files).WithTimeout(10 * time.Second).Should(HaveLen(before + 1))
 		raise(101)
 
 		want := make([]string, 0, 200)

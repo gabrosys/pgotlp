@@ -33,11 +33,21 @@ const (
 
 var eventKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
 
+// errEventBounds wraps the violations of an event queries file that parses.
+var errEventBounds = errors.New("invalid event queries")
+
 // parseEventQueries decodes an event queries file, ignoring unknown keys, and rejects keys, counts,
 // intervals and tolerances out of bounds; all violations come joined.
 func parseEventQueries(content []byte) (map[string]EventQuery, error) {
 	var result map[string]EventQuery
 	if err := yaml.Unmarshal(content, &result); err != nil {
+		return nil, fmt.Errorf("parse event queries: %w", err)
+	}
+	// A zero Duration can't tell an absent tolerance from 0s.
+	var given map[string]struct {
+		Tolerance *time.Duration `yaml:"tolerance"`
+	}
+	if err := yaml.Unmarshal(content, &given); err != nil {
 		return nil, fmt.Errorf("parse event queries: %w", err)
 	}
 
@@ -62,7 +72,9 @@ func parseEventQueries(content []byte) (map[string]EventQuery, error) {
 		if q.Interval < minEventInterval {
 			add("interval: must be at least %s, got %s", minEventInterval, q.Interval)
 		}
-		if q.Tolerance < 0 || q.Tolerance > maxEventTolerance {
+		if given[key].Tolerance == nil {
+			add("tolerance: required")
+		} else if q.Tolerance < 0 || q.Tolerance > maxEventTolerance {
 			add("tolerance: must be from 0s to %s, got %s", maxEventTolerance, q.Tolerance)
 		}
 		if q.Instances != "" && q.Instances != "primary" && q.Instances != "all" {
@@ -70,7 +82,7 @@ func parseEventQueries(content []byte) (map[string]EventQuery, error) {
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		return nil, fmt.Errorf("invalid event queries: %w", err)
+		return nil, fmt.Errorf("%w: %w", errEventBounds, err)
 	}
 
 	return result, nil

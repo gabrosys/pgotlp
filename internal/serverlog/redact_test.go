@@ -52,10 +52,48 @@ var _ = Describe("Redaction", func() {
 		},
 		{`connection "host=h password=''" failed; user "bob"`, `connection "host=h password=xxxxx" failed; user "bob"`},
 		{`unterminated quoted string at or near "'password=''my secret"`, `unterminated quoted string at or near "'password=xxxxx`},
+		{`ALTER ROLE r PASSWORD 'a\'b c' LOGIN`, `ALTER ROLE r PASSWORD xxxxx LOGIN`},
+		{
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h password=ab''cd dbname=d' PUBLICATION p`,
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h password=xxxxx dbname=d' PUBLICATION p`,
+		},
+		{
+			`parameter "primary_conninfo" changed to "host=h password=ab'cd user=u"`,
+			`parameter "primary_conninfo" changed to "host=h password=xxxxx user=u"`,
+		},
+		{
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h sslpassword=k3y password=pw' PUBLICATION p`,
+			`CREATE SUBSCRIPTION s CONNECTION 'host=h sslpassword=xxxxx password=xxxxx' PUBLICATION p`,
+		},
+		{`SELECT dblink_connect('SSLPassword=''k 3y'' host=h')`, `SELECT dblink_connect('SSLPassword=xxxxx host=h')`},
+		{
+			`CREATE USER MAPPING FOR u SERVER s OPTIONS (user 'u', password 'pw', sslpassword 'k3y')`,
+			`CREATE USER MAPPING FOR u SERVER s OPTIONS (user 'u', password xxxxx, sslpassword xxxxx)`,
+		},
+		{`ALTER USER MAPPING FOR u SERVER s OPTIONS (SET password 'pw')`, `ALTER USER MAPPING FOR u SERVER s OPTIONS (SET password xxxxx)`},
+		{`mysslpassword 'x' xsslpassword=y`, `mysslpassword 'x' xsslpassword=y`},
+		{
+			`CREATE SUBSCRIPTION s CONNECTION 'postgresql://u:s3cret@h:5432/d' PUBLICATION p`,
+			`CREATE SUBSCRIPTION s CONNECTION 'postgresql://u:xxxxx@h:5432/d' PUBLICATION p`,
+		},
+		{`SELECT dblink_connect('postgres://u:s3cret@h/d?sslmode=require')`, `SELECT dblink_connect('postgres://u:xxxxx@h/d?sslmode=require')`},
+		{`changed to "POSTGRESQL://u:s3cret@h1,h2/d"`, `changed to "POSTGRESQL://u:xxxxx@h1,h2/d"`},
+		{`CONNECTION 'postgresql://u:it''s me@h/d'`, `CONNECTION 'postgresql://u:xxxxx@h/d'`},
+		{`postgresql://u:p?#"@h`, `postgresql://u:xxxxx@h`},
+		{`changed to "postgresql://u:a'@h"`, `changed to "postgresql://u:xxxxx@h"`},
+		{`postgresql://u@h/d postgresql://h:5432/d postgresql://u:@h`, `postgresql://u@h/d postgresql://h:5432/d postgresql://u:@h`},
+		{`CONNECTION 'postgresql://h:5432' PUBLICATION p, 'a@b'`, `CONNECTION 'postgresql://h:5432' PUBLICATION p, 'a@b'`},
+		{`postgresql://h:5432 password=pw`, `postgresql://h:5432 password=xxxxx`},
+		{`postgresql://h postgresql://u:pw@h/d`, `postgresql://h postgresql://u:xxxxx@h/d`},
+		{
+			"-- was postgresql://old\nALTER SUBSCRIPTION s CONNECTION 'postgresql://u:pw@new/d'",
+			"-- was postgresql://old\nALTER SUBSCRIPTION s CONNECTION 'postgresql://u:xxxxx@new/d'",
+		},
+		{`password /* postgresql://u:pw@h/d */ x`, `password /* postgresql://u:xxxxx@h/d */ x`},
 	}
 
 	It("runs in linear time", func() {
-		for _, unit := range []string{"password\n-- ", "password /* ", "password = '", "password=''x"} {
+		for _, unit := range []string{"password\n-- ", "password /* ", "password = '", "password=''x", "postgres://:", "password /* postgres://:"} {
 			in := strings.Repeat(unit, (1<<20)/len(unit))
 			start := time.Now()
 			_, err := serverlog.NewRecord(serverlog.Entry{"message": in}, time.Unix(0, 0))

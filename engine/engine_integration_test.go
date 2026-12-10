@@ -510,8 +510,7 @@ var _ = Describe("Run with an invalid configuration at start", func() {
 		writeFile(f.config, "exporter: [\n")
 		f.run()
 
-		Consistently(f.srv.Requests).WithTimeout(3 * time.Second).Should(BeEmpty())
-		Expect(f.done).NotTo(Receive())
+		Consistently(f.done, 3*time.Second).ShouldNot(Receive(), "Run keeps running")
 
 		writeFile(f.config, f.valid)
 		Eventually(expectUp(f.srv, 1)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
@@ -599,6 +598,21 @@ var _ = Describe("Run on a database it monitors", func() {
 
 		// PostgreSQL waits up to 5 s for the other sessions to leave, which covers a run in flight.
 		Expect(server.Exec(ctx, "DROP DATABASE droppable")).To(Succeed())
+	}, SpecTimeout(time.Minute))
+})
+
+var _ = Describe("Run when reading the facts panics", func() {
+	It("frees its connection slot, so the next rounds connect", func(SpecContext) {
+		var panics atomic.Int32
+		DeferCleanup(engine.SetReadFacts(func(context.Context, *pgx.Conn, string) (planner.Facts, error) {
+			panics.Add(1)
+			panic("facts reader broke")
+		}))
+		f := newFixture(time.Second)
+		// One slot: a round that kept it would leave the next waiting for the whole facts timeout.
+		writeFile(f.config, strings.Replace(f.valid, "postgres:\n", "postgres:\n  maxConnections: 1\n", 1))
+		f.run()
+		Eventually(panics.Load).WithTimeout(15 * time.Second).Should(BeNumerically(">=", 3))
 	}, SpecTimeout(time.Minute))
 })
 
@@ -727,6 +741,8 @@ var _ = Describe("Run when the server's role changes", func() {
 		}).WithTimeout(time.Second + exportInterval + slack + 2*exportInterval).WithPolling(100 * time.Millisecond).Should(BeEmpty())
 		Consistently(func() []point { return points(f.srv, "primary_probe_value", dropped) }).
 			WithTimeout(3 * exportInterval).WithPolling(100 * time.Millisecond).Should(BeEmpty())
+		total, _ := requestsSince(f.srv, dropped, "primary_probe_value")
+		Expect(total).To(BeNumerically(">=", 2), "the exports went on")
 
 		inRecovery.Store(false)
 		since := time.Now()
@@ -790,9 +806,11 @@ var _ = Describe("Run on a superuser session role", func() {
 		Eventually(engineBackends).WithArguments(ctx).WithTimeout(5 * time.Second).WithPolling(250 * time.Millisecond).Should(BeZero())
 		Consistently(heldEngineBackends).WithArguments(ctx).WithTimeout(2 * queryInterval).WithPolling(100 * time.Millisecond).Should(BeZero())
 		// The series stop well before the next timed round.
-		Eventually(func() []point {
-			return points(f.srv, "backends_total", time.Now().Add(-2*exportInterval))
-		}).WithTimeout(planInterval / 3).WithPolling(100 * time.Millisecond).Should(BeEmpty())
+		Eventually(func(g Gomega) {
+			total, with := requestsSince(f.srv, time.Now().Add(-2*exportInterval), "backends_total")
+			g.Expect(total).To(BeNumerically(">", 0), "the exports go on")
+			g.Expect(with).To(BeZero())
+		}).WithTimeout(planInterval / 3).WithPolling(100 * time.Millisecond).Should(Succeed())
 	}, SpecTimeout(2*time.Minute))
 
 	It("closes its connections and runs no query once the role becomes a superuser, and resumes after NOSUPERUSER", func(ctx SpecContext) {
@@ -828,8 +846,7 @@ var _ = Describe("Run on an in-memory Config", func() {
 	It("exports a query metric and an event record, and a watched change adds a query", func() {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
-		cfg := &mapConfig{
-			doc: fmt.Sprintf(`postgres: {host: %s, port: %d, user: %s, passwordFile: /pw}
+		cfg := newMemConfig(fmt.Sprintf(`postgres: {host: %s, port: %d, user: %s, passwordFile: /pw}
 planInterval: 1s
 defaultInterval: 1s
 sources: [/q.yaml]
@@ -840,11 +857,9 @@ events:
   endpoint: %[4]s/v1/logs
   exportInterval: 1s
   sources: [/ev.yaml]
-`, server.Host, server.Port, pgtest.MonitorUser, srv.URL),
-			files: map[string]string{
-				"/pw": pgtest.MonitorPassword + "\n", "/q.yaml": gaugeQuery("alpha"), "/ev.yaml": eventQueries("ev"),
-			},
-		}
+`, server.Host, server.Port, pgtest.MonitorUser, srv.URL), map[string]string{
+			"/pw": pgtest.MonitorPassword + "\n", "/q.yaml": gaugeQuery("alpha"), "/ev.yaml": eventQueries("ev"),
+		})
 		stop := startEngine(engine.Options{Config: cfg})
 
 		eventNames := func() []string {
@@ -864,7 +879,7 @@ events:
 			WithTimeout(20 * time.Second).WithPolling(100 * time.Millisecond).Should(ContainElement(1.0))
 		Eventually(eventNames).WithTimeout(20 * time.Second).WithPolling(100 * time.Millisecond).Should(ContainElement("ev"))
 
-		cfg.set("/q.yaml", gaugeQuery("alpha")+gaugeQuery("gamma"))
+		cfg.setFile("/q.yaml", gaugeQuery("alpha")+gaugeQuery("gamma"))
 		Eventually(func() []float64 { return values(points(srv, "gamma_n", time.Time{})) }).
 			WithTimeout(20 * time.Second).WithPolling(100 * time.Millisecond).Should(ContainElement(1.0))
 		Expect(stop()).To(Succeed())

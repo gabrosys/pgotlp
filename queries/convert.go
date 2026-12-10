@@ -1,7 +1,6 @@
 package queries
 
 import (
-	"fmt"
 	"math"
 	"strconv"
 	"time"
@@ -86,11 +85,11 @@ func parseUint(s string) (uint64, bool) {
 func toString(t any) (string, bool) {
 	switch v := t.(type) {
 	case int64:
-		return fmt.Sprintf("%v", v), true
+		return strconv.FormatInt(v, 10), true
 	case float64:
-		return fmt.Sprintf("%v", v), true
+		return strconv.FormatFloat(v, 'g', -1, 64), true // the text of fmt's %v
 	case time.Time:
-		return fmt.Sprintf("%v", v.Unix()), true
+		return strconv.FormatInt(v.Unix(), 10), true
 	case nil:
 		return "", true
 	case []byte:

@@ -116,11 +116,12 @@ A series that disappears can't be marked stale, because the Go SDK has no flags 
 
 `Options.Extra func(engine.Round) []queries.Sample` adds samples the caller computes from the newest facts round to each export (`engine/engine.go`, `internal/producer/producer.go`):
 
-- The producer calls it once per collection, on the export goroutine, while a valid configuration is in force. It gets the newest `Round` ([architecture.md](architecture.md#engineoptions)): `RoundNone` before the first round ends, `RoundFailed` with `Err` after a failed round or during a superuser refusal, and `RoundOK` with the facts otherwise. `Rounds` and `Failures` count every round since `Run` started, and `Duration` is the round's own.
+- The producer calls it once per collection, on a goroutine of its own, while a valid configuration is in force, and waits for it for half the time left before the tick's deadline of 0.9 × `exporter.interval`, so the export keeps the other half. It gets the newest `Round` ([architecture.md](architecture.md#engineoptions)): `RoundNone` before the first round ends, `RoundFailed` with `Err` after a failed round or during a superuser refusal, and `RoundOK` with the facts otherwise. `Rounds` and `Failures` count every round since `Run` started, and `Duration` is the round's own.
 - Its samples go through the same producer as the query samples, with the same resource and scope and in the same batch. Of two returned samples with the same name and labels, the first is kept.
 - A counter or histogram sample exports its `Start` as its start time; a zero `Start` exports none. A gauge exports no start time. Query samples take their start times from the snapshot ([Export](#export)), which ignores `Start`.
 - Its samples count against `limits.maxSeriesTotal`: they take the room the snapshot leaves under the cap. The rest are dropped and counted in `pgotlp_query_dropped_series_total{query="extra",reason="series_total"}`; plan changes keep that count. `pgotlp_series` does not count them.
 - A panic in `Extra` is recovered and logged once per site. That collection exports no `Extra` samples, and the engine keeps running.
+- A call still running when the wait ends exports no samples, and no other call starts until it returns, so the collections in between export no `Extra` samples either. The first of those collections logs `extra samples skipped`, and the next call that returns in time logs `extra samples in time again`. A call still running when `Run` returns is left to finish.
 
 ## Self-metrics
 

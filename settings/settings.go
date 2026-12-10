@@ -16,6 +16,8 @@ import (
 const (
 	minInterval     = time.Second
 	minQueryTimeout = 100 * time.Millisecond
+	// minLockTimeout keeps lock_timeout off 0, which PostgreSQL reads as no timeout.
+	minLockTimeout = time.Millisecond
 	// maxTimeoutMillis is the maximum of statement_timeout, lock_timeout and
 	// idle_in_transaction_session_timeout in PostgreSQL 18 (postgres --describe-config).
 	maxTimeoutMillis = 2147483647
@@ -115,8 +117,8 @@ type Events struct {
 }
 
 // EventsExporter returns the events exporter's settings: events.endpoint, events.exportInterval and the
-// exporter's TLS, with the connection settings of s.Events or, where those are empty, the exporter's
-// (Events). s.Events must not be nil.
+// exporter's TLS; the protocol, compression and headers file of s.Events, or the exporter's where empty; and the
+// timeout of s.Events, or DefaultExporterTimeout of the export interval when zero. s.Events must not be nil.
 func (s Settings) EventsExporter() Exporter {
 	ev := s.Events
 	return s.signalExporter(Exporter{
@@ -168,7 +170,7 @@ type EventLimits struct {
 
 // Logs configures the reading of the server's jsonlog files and their export.
 type Logs struct {
-	Directory            string        `yaml:"directory"` // relative to the settings file's directory
+	Directory            string        `yaml:"directory"` // Parse resolves a relative path against the settings file's directory
 	Files                string        `yaml:"files"`     // path.Match pattern of the file names
 	PollInterval         time.Duration `yaml:"pollInterval"`
 	Include              []LogRule     `yaml:"include"` // empty: every entry
@@ -297,8 +299,8 @@ func (s Settings) validateLimits() []error {
 	if l.QueryTimeout > maxQueryTimeout {
 		errs = append(errs, fmt.Errorf("limits.queryTimeout: must be at most %dms, got %s", maxQueryTimeout.Milliseconds(), l.QueryTimeout))
 	}
-	if l.LockTimeout <= 0 {
-		errs = append(errs, fmt.Errorf("limits.lockTimeout: must be positive, got %s", l.LockTimeout))
+	if l.LockTimeout < minLockTimeout {
+		errs = append(errs, fmt.Errorf("limits.lockTimeout: must be at least %s, got %s", minLockTimeout, l.LockTimeout))
 	}
 	if l.LockTimeout > maxLockTimeout {
 		errs = append(errs, fmt.Errorf("limits.lockTimeout: must be at most %dms, got %s", maxLockTimeout.Milliseconds(), l.LockTimeout))
@@ -342,7 +344,7 @@ func (s Settings) validateExporter() []error {
 	if e.Interval < minInterval {
 		errs = append(errs, fmt.Errorf("exporter.interval: must be at least %s, got %s", minInterval, e.Interval))
 	}
-	if err := CheckExporterTimeout(e.Timeout, e.Interval); err != nil {
+	if err := checkExporterTimeout(e.Timeout, e.Interval); err != nil {
 		errs = append(errs, fmt.Errorf("exporter.timeout: %w, got %s", err, e.Timeout))
 	}
 	if e.MaxPointsPerRequest < 1 {
@@ -387,7 +389,7 @@ func (s Settings) validateEvents() []error {
 		errs = append(errs, fmt.Errorf("events.exportInterval: must be at least %s, got %s", minInterval, e.ExportInterval))
 	}
 	timeout := s.EventsExporter().Timeout
-	if err := CheckExporterTimeout(timeout, e.ExportInterval); err != nil {
+	if err := checkExporterTimeout(timeout, e.ExportInterval); err != nil {
 		errs = append(errs, fmt.Errorf("exporter.timeout: for events, %w, got %s", err, timeout))
 	}
 	l := e.Limits
@@ -469,7 +471,7 @@ func (s Settings) validateLogs() []error {
 		errs = append(errs, fmt.Errorf("logs.exportInterval: must be at least %s, got %s", minInterval, l.ExportInterval))
 	}
 	timeout := s.LogsExporter().Timeout
-	if err := CheckExporterTimeout(timeout, l.ExportInterval); err != nil {
+	if err := checkExporterTimeout(timeout, l.ExportInterval); err != nil {
 		errs = append(errs, fmt.Errorf("exporter.timeout: for logs, %w, got %s", err, timeout))
 	}
 	lim := l.Limits
@@ -493,10 +495,10 @@ func (s Settings) validateLogs() []error {
 }
 
 func checkLogRules(field string, rules []LogRule) []error {
-	if len(rules) > maxLogRules {
-		return []error{fmt.Errorf("%s: must list at most %d rules, got %d", field, maxLogRules, len(rules))}
-	}
 	var errs []error
+	if len(rules) > maxLogRules {
+		errs = append(errs, fmt.Errorf("%s: must list at most %d rules, got %d", field, maxLogRules, len(rules)))
+	}
 	for i, r := range rules {
 		key := fmt.Sprintf("%s[%d]", field, i)
 		lists := []struct {
@@ -551,8 +553,9 @@ func plaintext(endpoint string) bool {
 	return err == nil && u.Scheme == "http"
 }
 
-// CheckExporterTimeout checks the per-attempt timeout against the export interval. The error holds no value.
-func CheckExporterTimeout(timeout, interval time.Duration) error {
+// checkExporterTimeout checks the per-attempt timeout against the export interval. The error message gives half
+// the interval.
+func checkExporterTimeout(timeout, interval time.Duration) error {
 	if timeout <= 0 || timeout > interval/2 {
 		return fmt.Errorf("must be above 0 and at most half of the export interval (%s)", interval/2)
 	}
@@ -568,7 +571,7 @@ var (
 func CheckEndpoint(endpoint string) error {
 	u, err := url.Parse(endpoint)
 	switch {
-	case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "":
+	case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "":
 		return errEndpointURL
 	case u.User != nil || u.RawQuery != "" || u.Fragment != "":
 		return errEndpointParts

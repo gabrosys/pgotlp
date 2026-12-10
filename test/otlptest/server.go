@@ -43,8 +43,8 @@ type Request struct {
 	Header          http.Header // HTTP headers, or gRPC metadata
 	ContentEncoding string      // HTTP Content-Encoding, or the gRPC grpc-encoding
 	ClientCerts     []*x509.Certificate
-	Metrics         *colmetricpb.ExportMetricsServiceRequest // nil when the body did not decode or held logs
-	Logs            *collogpb.ExportLogsServiceRequest       // nil when the body did not decode or held metrics
+	Metrics         *colmetricpb.ExportMetricsServiceRequest // nil when the request held logs
+	Logs            *collogpb.ExportLogsServiceRequest       // nil when the request held metrics
 	Size            int                                      // bytes of the request before compression
 	Received        time.Time
 }
@@ -95,6 +95,7 @@ type Response struct {
 	Message    string          // partial success: error message
 	Delay      time.Duration   // wait before answering
 	Block      <-chan struct{} // answer only once closed
+	Body       []byte          // HTTP: a 200 response body sent in place of the encoded answer
 }
 
 // Server records every export and answers with the scripted responses.
@@ -240,7 +241,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	logs := strings.HasSuffix(r.URL.Path, "/v1/logs")
 	if err := decodeHTTP(r, &req, logs); err != nil {
+		// Not a delivery: a count of requests never includes a body that does not decode.
 		s.note(err)
+		http.Error(w, "otlptest: "+err.Error(), http.StatusBadRequest)
+		return
 	}
 	resp := s.record(req)
 	s.wait(r.Context(), resp)
@@ -255,6 +259,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(resp.HTTPStatus)
 		if _, err := io.WriteString(w, "otlptest: status "+strconv.Itoa(resp.HTTPStatus)); err != nil {
+			s.note(fmt.Errorf("write response: %w", err))
+		}
+		return
+	}
+	if resp.Body != nil {
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		if _, err := w.Write(resp.Body); err != nil {
 			s.note(fmt.Errorf("write response: %w", err))
 		}
 		return

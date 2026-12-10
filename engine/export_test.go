@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Masterminds/semver/v3"
+	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -28,6 +29,13 @@ import (
 	"github.com/gabrosys/pgotlp/settings"
 	"github.com/gabrosys/pgotlp/sources"
 )
+
+// SetReadFacts makes the facts round read the facts on its connection with read until restore is called.
+func SetReadFacts(read func(context.Context, *pgx.Conn, string) (planner.Facts, error)) (restore func()) {
+	prev := readFacts
+	readFacts = read
+	return func() { readFacts = prev }
+}
 
 // RunWith is Run with gather in place of the facts round's PostgreSQL queries; nil means those queries.
 func RunWith(ctx context.Context, o Options, gather func(context.Context, settings.Settings) (planner.Facts, error)) error {
@@ -162,9 +170,7 @@ func RunWithBrokenBookkeeping(ctx context.Context, job planner.Job, n int) (erro
 	}, func(planner.Job, int) {})
 	job.Interval = 10 * time.Millisecond
 	e.sched.Update(planner.Plan{Jobs: []planner.Job{job}})
-	if err := e.sched.Run(rctx); err != nil {
-		return 0, false, errors.Join(err, e.mp.Shutdown(ctx))
-	}
+	e.sched.Run(rctx)
 
 	points, _ := e.store.Points()
 	for _, p := range points {

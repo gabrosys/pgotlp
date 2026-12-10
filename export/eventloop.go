@@ -2,6 +2,8 @@ package export
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"time"
@@ -78,8 +80,13 @@ func NewLogLoop(
 }
 
 // Run exports after a random offset below one interval and then once per interval, until ctx ends.
-// It then makes one last export within the per-attempt timeout and shuts the exporter down.
+// It then makes one last export within the per-attempt timeout and shuts the exporter down. An interval
+// that is not positive returns an error at once.
 func (l *EventLoop) Run(ctx context.Context) error {
+	defer l.finish(ctx)
+	if l.interval <= 0 {
+		return fmt.Errorf("%s export interval %s: must be positive", l.stats.name, l.interval)
+	}
 	logger := logctx.From(ctx)
 	l.stats.retainEndpoint(l.exp.ComponentType(), l.exp.address, l.exp.port)
 
@@ -97,16 +104,20 @@ func (l *EventLoop) Run(ctx context.Context) error {
 			next = next.Add((now.Sub(next)/l.interval + 1) * l.interval)
 		}
 	}
+	return nil
+}
 
+// finish makes one last export within the per-attempt timeout and shuts the exporter down.
+func (l *EventLoop) finish(ctx context.Context) {
+	logger := logctx.From(ctx)
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.exp.s.Timeout)
 	defer cancel()
 	safe.Call(logger, "last "+l.stats.name+" export", func() { l.drain(fctx) })
 	sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer scancel()
 	if err := l.exp.Shutdown(sctx); err != nil {
-		logctx.From(ctx).Error("shut down "+l.stats.name+"s exporter", "error", err, "otel.component.type", l.exp.ComponentType())
+		logger.Error("shut down "+l.stats.name+"s exporter", "error", err, "otel.component.type", l.exp.ComponentType())
 	}
-	return nil
 }
 
 // drain sends the queued records in requests until the queue is empty or a request fails transiently.
@@ -114,7 +125,7 @@ func (l *EventLoop) drain(ctx context.Context) {
 	l.queue.sending.Lock()
 	defer l.queue.sending.Unlock()
 	// The records queued now; later ones wait for the next drain.
-	left := len(l.queue.head())
+	left := l.queue.queued()
 	for left > 0 {
 		batch, keys := l.queue.next(left, l.maxRecords, l.exp.maxRequest())
 		done, stop := l.send(ctx, batch, keys)
@@ -126,12 +137,15 @@ func (l *EventLoop) drain(ctx context.Context) {
 	}
 }
 
-// send exports batch, whose records came from the queries and databases keys, and returns how many leave the queue: all of them once accepted, rejected or
-// refused for good, none on a transient failure, which stops the export. A request the SDK refuses
-// as too large is sent in two halves.
+// send exports batch, whose records came from the queries and databases keys, and returns how many leave the
+// queue: all of them once accepted, rejected or refused for good, and none of a request that fails transiently,
+// which stops the export. A request the SDK refuses as too large is sent in two halves.
 func (l *EventLoop) send(ctx context.Context, batch []sdklog.Record, keys []selfmetrics.QueryDatabase) (done int, stop bool) {
 	logger := logctx.From(ctx)
 	err := l.exp.export(ctx, batch)
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return 0, true // a stop cut the request short; the last export sends the records
+	}
 	rec := selfmetrics.ExportRecord{
 		Outcome: selfmetrics.OutcomeOK, At: clock.Now(), Points: len(batch),
 		ComponentType: l.exp.ComponentType(), ServerAddress: l.exp.address, ServerPort: l.exp.port,
@@ -145,6 +159,8 @@ func (l *EventLoop) send(ctx context.Context, batch []sdklog.Record, keys []self
 		l.failed(errorType, func() {
 			logger.Info(l.stats.name+" export partially rejected", "rejected", rejected, "error", err.Error())
 		})
+	case errors.Is(err, errAnswerUnread):
+		l.failed(answerUnread, func() { logger.Warn("export "+l.stats.name+"s", "error", err.Error()) })
 	case errorType == errorTypeTooLarge && len(batch) > 1:
 		half := (len(batch) + 1) / 2
 		if done, stop = l.send(ctx, batch[:half], keys[:half]); stop {

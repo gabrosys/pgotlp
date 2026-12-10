@@ -113,11 +113,21 @@ func catalogNames(sql string, match func(string) bool) []string {
 		}
 
 		if end, dotted := dotBefore(sql, loc[0]); dotted {
-			start := end
-			for start > 0 && isIdentifierChar(sql[start-1]) {
-				start--
+			start, schema := end, ""
+			if end > 0 && sql[end-1] == '"' {
+				// A quoted schema name keeps its case.
+				start = strings.LastIndexByte(sql[:end-1], '"')
+				if start < 0 || start > 0 && sql[start-1] == '"' {
+					continue // a doubled quote inside the name: not pg_catalog
+				}
+				schema = sql[start+1 : end-1]
+			} else {
+				for start > 0 && isIdentifierChar(sql[start-1]) {
+					start--
+				}
+				schema = strings.ToLower(sql[start:end])
 			}
-			if !strings.EqualFold(sql[start:end], "pg_catalog") {
+			if schema != "pg_catalog" {
 				continue
 			}
 			// A longer qualified name such as db.pg_catalog.pg_locks is not a plain catalog reference.

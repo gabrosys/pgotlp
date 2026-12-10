@@ -3,7 +3,9 @@ package producer
 
 import (
 	"context"
+	"log/slog"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -28,14 +30,18 @@ type Snapshot struct {
 	store   *snapshot.Store
 	onDrops func(map[snapshot.Key]map[queries.DropReason]int)
 	extra   func() []queries.Sample
+	running atomic.Bool // an extra call has not returned
+	late    atomic.Bool // a skip was logged and no call has returned in time since
 }
 
 // New returns a Snapshot reading store. onDrops may be nil; it receives the series dropped
 // per Key and reason once per Produce when there are any: duplicate for a repeated series or a kind
 // that conflicts with the metric's first, conversion for a histogram without data or an unknown kind.
-// extra, when not nil, is called once per Produce; its samples join the snapshot's points of the same name.
-// An extra counter or histogram keeps its Start as its start time.
-// A panic in extra drops only its samples (safe.Call); Produce itself never fails.
+// extra, when not nil, is called once per Produce on a goroutine of its own; its samples join the snapshot's
+// points of the same name. An extra counter or histogram keeps its Start as its start time.
+// Produce waits for extra until half the time left before ctx's deadline, or until ctx ends; a call still running
+// then, or one that panics (safe.Call), drops only its samples, and no other call starts until it returns.
+// Produce itself never fails.
 // An extra sample wins over a snapshot series of its name and labels, or of its name and another kind;
 // the snapshot's series counts as a duplicate. Of repeated extra samples the first is kept. Extra samples
 // beyond the room the store's cap leaves are dropped as DropSeriesTotal under ExtraKey.
@@ -44,6 +50,45 @@ func New(
 	extra func() []queries.Sample,
 ) *Snapshot {
 	return &Snapshot{store: store, onDrops: onDrops, extra: extra}
+}
+
+// extraSamples returns the samples of extra, or none when it panics or has not returned halfway to ctx's
+// deadline: the export keeps the other half.
+func (p *Snapshot) extraSamples(ctx context.Context) []queries.Sample {
+	logger := logctx.From(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	if !p.running.CompareAndSwap(false, true) {
+		p.skipped(logger)
+		return nil
+	}
+	done := make(chan []queries.Sample, 1)
+	go func() {
+		var samples []queries.Sample
+		safe.Call(logger, "extra samples", func() { samples = p.extra() })
+		p.running.Store(false)
+		done <- samples
+	}()
+	select {
+	case samples := <-done:
+		if p.late.CompareAndSwap(true, false) {
+			logger.Info("extra samples in time again")
+		}
+		return samples
+	case <-ctx.Done():
+		p.skipped(logger)
+		return nil
+	}
+}
+
+// skipped logs the first collection that exports no extra samples because a call is still running.
+func (p *Snapshot) skipped(logger *slog.Logger) {
+	if p.late.CompareAndSwap(false, true) {
+		logger.Warn("extra samples skipped", "reason", "Extra did not return in time")
+	}
 }
 
 // metricBuilder collects the data points of one metric name.
@@ -58,7 +103,7 @@ type metricBuilder struct {
 func (p *Snapshot) Produce(ctx context.Context) ([]metricdata.ScopeMetrics, error) {
 	var extra []queries.Sample
 	if p.extra != nil {
-		safe.Call(logctx.From(ctx), "extra samples", func() { extra = p.extra() })
+		extra = p.extraSamples(ctx)
 	}
 	points, duplicates := p.store.Points()
 	drops := make(map[snapshot.Key]map[queries.DropReason]int)
@@ -96,7 +141,7 @@ func (p *Snapshot) Produce(ctx context.Context) ([]metricdata.ScopeMetrics, erro
 		all = append(all, pt)
 	}
 	for _, pt := range points {
-		if _, dup := extraIDs[queries.SeriesID(pt.Metric, pt.Labels)]; dup {
+		if _, dup := extraIDs[pt.ID]; dup {
 			drop(pt.Key, queries.DropDuplicate, 1)
 
 			continue

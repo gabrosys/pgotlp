@@ -26,7 +26,7 @@
   name: pgotlp_query_capped_series
   instrument: gauge
   unit: "{series}"
-  description: Series a capped query would have produced in its last run.
+  description: Series a capped run had counted when it stopped.
   attributes: [query, database]
 - component: engine
   name: pgotlp_query_dropped_series_total
@@ -49,7 +49,7 @@
   name: pgotlp_config_duplicate_queries_total
   instrument: counter
   unit: "{query}"
-  description: Duplicate query names found while loading a source.
+  description: Duplicate query keys found while loading a source.
   attributes: [source]
 - component: engine
   name: pgotlp_config_info

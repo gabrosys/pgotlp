@@ -15,7 +15,12 @@ The settings bound the engine's memory, connections, series and time; each bound
 - Server log time: no file descriptor outlives a poll, except in a poll stuck in a file call, and each poll reads at most `logs.limits.maxBytesPerPoll`.
 - Self-metrics: every attribute value comes from configuration, and each instrument allows 10000 series.
 - Panic log: at most 1024 sites remembered ([engine.md](engine.md#execution)).
+- `Extra`: one call at a time; a call that never returns holds one goroutine ([engine.md](engine.md#the-extra-hook)).
 - Time: every statement has `statement_timeout` and a context deadline, every connect a 5 s timeout, every facts round a deadline, every export attempt `exporter.timeout`, and every retry sequence ends within its export interval.
+
+## Not bounded
+
+- Histogram buckets: the snapshot keeps every distinct bound a histogram row returns, so `limits.maxSeriesTotal` bounds the number of series but not their size. The engine trusts the queries files and does not cap the buckets; keep the bound arrays of histogram queries short.
 
 ## Cost per run
 

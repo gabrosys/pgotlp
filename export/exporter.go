@@ -58,9 +58,12 @@ func newLink(s settings.Exporter, httpComponent, grpcComponent string, read sour
 	if s.Protocol == settings.ProtocolHTTP {
 		component = httpComponent
 	}
+	if err := settings.CheckEndpoint(s.Endpoint); err != nil {
+		return link{}, material{}, fmt.Errorf("exporter endpoint %q: %w", settings.RedactEndpoint(s.Endpoint), err)
+	}
 	u, err := url.Parse(s.Endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return link{}, material{}, fmt.Errorf("exporter endpoint %q: not an http or https URL with a host", settings.RedactEndpoint(s.Endpoint))
+	if err != nil {
+		return link{}, material{}, errors.New("exporter endpoint: does not parse") // url.Parse's error quotes the URL
 	}
 	l := link{s: s, component: component, address: u.Hostname(), secure: u.Scheme == "https"}
 	l.port = 80
@@ -146,7 +149,8 @@ func (l *link) dial(m material, userAgent string) error {
 	if l.s.Compression != "none" {
 		opts = append(opts, grpc.WithDefaultCallOptions(grpc.UseCompressor(gzip.Name)))
 	}
-	conn, err := grpc.NewClient(net.JoinHostPort(l.address, strconv.Itoa(l.port)), opts...)
+	// An explicit scheme, so a host such as unix or passthrough is not read as a resolver.
+	conn, err := grpc.NewClient("dns:///"+net.JoinHostPort(l.address, strconv.Itoa(l.port)), opts...)
 	if err != nil {
 		return fmt.Errorf("create grpc client: %w", err)
 	}
@@ -169,9 +173,10 @@ func (l *link) close() error {
 }
 
 // send runs export under the export timeout and returns the last HTTP status the transport saw,
-// 0 for gRPC or no response. The error of a last attempt with a non-2xx status is an httpStatusError.
+// 0 for gRPC or no response. The error of a last attempt with a non-2xx status is an httpStatusError; one with a
+// 2xx status wraps errAnswerUnread.
 func (l *link) send(ctx context.Context, export func(context.Context) error) (int, error) {
-	// Created before the SDK's own export timeout, so it expires first with context.DeadlineExceeded.
+	// Created before the gRPC exporters' own export timeout, so it expires first with context.DeadlineExceeded.
 	ctx, cancel := context.WithTimeout(ctx, l.exportTimeout())
 	defer cancel()
 	a := &attempts{}
@@ -180,7 +185,10 @@ func (l *link) send(ctx context.Context, export func(context.Context) error) (in
 	if err == nil {
 		return last, nil
 	}
-	if final != 0 && (final < 200 || final > 299) {
+	switch {
+	case final >= 200 && final <= 299:
+		err = fmt.Errorf("%w: %w", errAnswerUnread, err)
+	case final != 0:
 		err = &httpStatusError{code: final, err: err}
 	}
 	return last, fmt.Errorf("otlp export: %w", err)
@@ -194,7 +202,8 @@ type Exporter struct {
 	exp sdkmetric.Exporter
 }
 
-// NewExporter builds the exporter from s and reads its TLS and header files once with read.
+// NewExporter builds the exporter from s and reads its TLS and header files once with read. s.Endpoint must pass
+// settings.CheckEndpoint.
 func NewExporter(ctx context.Context, s settings.Exporter, read sources.ReadFile) (*Exporter, error) {
 	l, m, err := newLink(s, componentHTTP, componentGRPC, read)
 	if err != nil {
@@ -232,8 +241,6 @@ func (e *Exporter) initHTTP(ctx context.Context, m material) error {
 			Enabled: true, InitialInterval: initial, MaxInterval: maxInterval, MaxElapsedTime: maxElapsed,
 		}),
 		otlpmetrichttp.WithMaxRequestSize(maxRequestHTTP),
-		otlpmetrichttp.WithTemporalitySelector(sdkmetric.CumulativeTemporalitySelector),
-		otlpmetrichttp.WithAggregationSelector(sdkmetric.DefaultAggregationSelector),
 	)
 	if err != nil {
 		e.rt.CloseIdleConnections()
@@ -257,11 +264,6 @@ func (e *Exporter) initGRPC(ctx context.Context, m material) error {
 			Enabled: true, InitialInterval: initial, MaxInterval: maxInterval, MaxElapsedTime: maxElapsed,
 		}),
 		otlpmetricgrpc.WithMaxRequestSize(maxRequestGRPC),
-		otlpmetricgrpc.WithTemporalitySelector(sdkmetric.CumulativeTemporalitySelector),
-		otlpmetricgrpc.WithAggregationSelector(sdkmetric.DefaultAggregationSelector),
-	}
-	if e.s.Compression != "none" {
-		expOpts = append(expOpts, otlpmetricgrpc.WithCompressor(gzip.Name))
 	}
 	exp, err := otlpmetricgrpc.New(ctx, expOpts...)
 	if err != nil {

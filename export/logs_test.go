@@ -214,6 +214,47 @@ func resourceOf(r otlptest.Request) map[string]string {
 }
 
 var _ = Describe("Events export", func() {
+	It("returns an error for an interval that is not positive", func(ctx SpecContext) {
+		srv := newLogServer(settings.ProtocolHTTP)
+		h := newEventHarness(1)
+		h.use(newEventsExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), 0)
+		Expect(h.eloop.Run(ctx)).To(MatchError(ContainSubstring("interval")))
+	})
+
+	It("logs no failure for an export a stop cuts short (http)", func() {
+		srv := newLogServer(settings.ProtocolHTTP)
+		block := make(chan struct{})
+		DeferCleanup(func() { close(block) })
+		srv.Respond(otlptest.Response{Block: block}, otlptest.Response{})
+		h := newEventHarness(1)
+		h.use(newEventsExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), 10*time.Second)
+		h.enqueue(emit(h.pipe, 0, 2, 1))
+		h.start()
+		// The blocked export keeps the loop off the clock, so the clock steps without waiting for it.
+		Eventually(func() int {
+			h.clk.Step(time.Second)
+			return len(srv.Requests())
+		}).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).ShouldNot(BeZero())
+
+		h.stop()
+		Expect(h.logged()).NotTo(ContainElement(ContainSubstring(`msg="export events"`)))
+	})
+
+	It("delivered: takes a 200 whose body does not decode as accepted and sends its records once (http)", func() {
+		srv := newLogServer(settings.ProtocolHTTP)
+		srv.Respond(otlptest.Response{Body: []byte("not a protobuf message")})
+		h := newEventHarness(1)
+		h.use(newEventsExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), 2*time.Second)
+		h.enqueue(emit(h.pipe, 0, 2, 1))
+		h.start()
+
+		h.stepUntilRequests(srv, 1)
+		for range 3 {
+			h.stepIdle(2 * time.Second)
+		}
+		Expect(srv.Requests()).To(HaveLen(1))
+	})
+
 	for _, protocol := range []string{settings.ProtocolHTTP, settings.ProtocolGRPC} {
 		It("record: sends each record with its fields and the metrics' resource and scope ("+protocol+")", func() {
 			srv := newLogServer(protocol)

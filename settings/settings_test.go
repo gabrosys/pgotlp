@@ -242,6 +242,7 @@ var _ = Describe("Validate", func() {
 		Entry("empty endpoint", func(s *settings.Settings) { s.Exporter.Endpoint = "" }, "exporter.endpoint"),
 		Entry("non-http endpoint", func(s *settings.Settings) { s.Exporter.Endpoint = "ftp://x" }, "exporter.endpoint"),
 		Entry("endpoint without host", func(s *settings.Settings) { s.Exporter.Endpoint = "http://" }, "exporter.endpoint"),
+		Entry("endpoint with a port and no host", func(s *settings.Settings) { s.Exporter.Endpoint = "https://:4317" }, "exporter.endpoint"),
 		Entry("endpoint without scheme", func(s *settings.Settings) { s.Exporter.Endpoint = "collector:4318" }, "exporter.endpoint"),
 		Entry("endpoint with a user and password", func(s *settings.Settings) {
 			s.Exporter.Endpoint = "http://user:pw@x/v1/metrics"
@@ -300,6 +301,9 @@ var _ = Describe("Validate", func() {
 		Entry("queryTimeout at INT_MAX/2 ms", func(s *settings.Settings) { s.Limits.QueryTimeout = 1073741823 * time.Millisecond }, ""),
 		Entry("queryTimeout one past", func(s *settings.Settings) { s.Limits.QueryTimeout = 1073741824 * time.Millisecond },
 			"limits.queryTimeout: must be at most 1073741823ms"),
+		Entry("lockTimeout at 1ms", func(s *settings.Settings) { s.Limits.LockTimeout = time.Millisecond }, ""),
+		Entry("lockTimeout below 1ms", func(s *settings.Settings) { s.Limits.LockTimeout = 999 * time.Microsecond },
+			"limits.lockTimeout: must be at least 1ms, got 999µs"),
 		Entry("lockTimeout at INT_MAX ms", func(s *settings.Settings) { s.Limits.LockTimeout = 2147483647 * time.Millisecond }, ""),
 		Entry("lockTimeout one past", func(s *settings.Settings) { s.Limits.LockTimeout = 2147483648 * time.Millisecond },
 			"limits.lockTimeout: must be at most 2147483647ms"),
@@ -706,6 +710,19 @@ var _ = Describe("logs validation", func() {
 		for _, c := range logsCases {
 			Expect(err).To(MatchError(ContainSubstring(c.key+": ")), c.name)
 		}
+	})
+
+	It("reports the rules of a list that is too long", func() {
+		s := withLogs()
+		s.Logs.Include = make([]settings.LogRule, 33)
+		for i := range s.Logs.Include {
+			s.Logs.Include[i] = settings.LogRule{MinSeverity: "WARNING"}
+		}
+		s.Logs.Include[0] = settings.LogRule{Message: "("}
+
+		err := s.Validate()
+		Expect(err).To(MatchError(ContainSubstring("logs.include: must list at most 32 rules")))
+		Expect(err).To(MatchError(ContainSubstring("logs.include[0].message")))
 	})
 
 	It("accepts as minSeverity the levels the selection ranks, in its order", func() {

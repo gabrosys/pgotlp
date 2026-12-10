@@ -29,7 +29,7 @@ func NewMeterProvider(reader sdkmetric.Reader, views ...sdkmetric.View) *sdkmetr
 	)
 }
 
-// views returns the views a MeterProvider needs for the catalogue: the duration
+// catalogueViews returns the views a MeterProvider needs for the catalogue: the duration
 // histogram has no bucket boundaries, which an instrument option cannot express.
 func catalogueViews() []sdkmetric.View {
 	single := sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: []float64{}}}

@@ -327,6 +327,17 @@ var _ = Describe("Loader parse errors of sensitive sources", func() {
 		Expect(st.Err.Error()).NotTo(ContainSubstring("SENTINE"))
 	})
 
+	It("says an event queries file is out of bounds, not that its YAML is invalid, and quotes none of it", func() {
+		events := func(string) ([]byte, error) {
+			return []byte(sentinel + ":\n  query: q\n  timestampColumn: ts\n  interval: 500ms\n  tolerance: 0s\n"), nil
+		}
+		r := sources.NewEventLoader(events, []string{"secret/e.yaml"}, func(string) bool { return true }).Load()
+
+		err := r.Status[0].Err
+		Expect(err).To(MatchError(And(ContainSubstring("secret/e.yaml"), ContainSubstring("out of bounds"))))
+		Expect(err.Error()).NotTo(Or(ContainSubstring("YAML"), ContainSubstring("user queries"), ContainSubstring("SENTINE")))
+	})
+
 	It("keeps the message of a source that is not sensitive", func() {
 		r := sources.NewLoader(content, []string{"plain/q/queries.yaml"},
 			func(name string) bool { return name == "secret/q/queries.yaml" }, builtin).Load()

@@ -13,7 +13,6 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/status"
 
 	"github.com/gabrosys/pgotlp/settings"
@@ -26,7 +25,8 @@ const (
 )
 
 // LogExporter wraps otlploghttp or otlploggrpc on its own link, with the settings of the metrics
-// exporter's: retries within one export interval, request caps, no redirect and no environment.
+// exporter's: retries within one export interval, request caps, no redirect, and no OTEL_* variable that changes
+// where or how it sends.
 // It reads its files once; a configuration change builds a new LogExporter.
 type LogExporter struct {
 	link
@@ -36,7 +36,7 @@ type LogExporter struct {
 }
 
 // NewEventsExporter builds the events exporter from s.EventsExporter, and reads its TLS and header files
-// once with read.
+// once with read. The endpoint must pass settings.CheckEndpoint.
 func NewEventsExporter(ctx context.Context, s settings.Settings, read sources.ReadFile) (*LogExporter, error) {
 	if s.Events == nil {
 		return nil, errors.New("events exporter: no events settings")
@@ -45,7 +45,7 @@ func NewEventsExporter(ctx context.Context, s settings.Settings, read sources.Re
 }
 
 // NewLogsExporter builds the logs exporter from s.LogsExporter, and reads its TLS and header files
-// once with read.
+// once with read. The endpoint must pass settings.CheckEndpoint.
 func NewLogsExporter(ctx context.Context, s settings.Settings, read sources.ReadFile) (*LogExporter, error) {
 	if s.Logs == nil {
 		return nil, errors.New("logs exporter: no logs settings")
@@ -114,9 +114,6 @@ func (e *LogExporter) initGRPC(ctx context.Context, m material) error {
 		}),
 		otlploggrpc.WithMaxRequestSize(maxRequestGRPC),
 	}
-	if e.s.Compression != "none" {
-		opts = append(opts, otlploggrpc.WithCompressor(gzip.Name))
-	}
 	exp, err := otlploggrpc.New(ctx, opts...)
 	if err != nil {
 		return errors.Join(fmt.Errorf("create otlp grpc log exporter: %w", err), e.close())
@@ -169,7 +166,7 @@ func permanent(err error) bool {
 	return !slices.Contains(retryableCodes, s.Code())
 }
 
-// retryableCodes are the gRPC codes the events exporter retries, and OK.
+// retryableCodes are the gRPC codes the events and logs exporters retry.
 var retryableCodes = []codes.Code{
-	codes.OK, codes.Canceled, codes.DeadlineExceeded, codes.Aborted, codes.OutOfRange, codes.Unavailable, codes.DataLoss,
+	codes.Canceled, codes.DeadlineExceeded, codes.Aborted, codes.OutOfRange, codes.Unavailable, codes.DataLoss,
 }

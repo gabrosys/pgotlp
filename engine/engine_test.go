@@ -206,6 +206,20 @@ var _ = Describe("Options.Extra", func() {
 		h.advance(h.has("up", map[string]string{"instance": "mem"}, 0))
 	})
 
+	It("keeps exporting and stops while Extra blocks", func() {
+		release := make(chan struct{})
+		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), httpFiles()) }, primary,
+			runOptions{extra: func(engine.Round) []queries.Sample { <-release; return nil }})
+		DeferCleanup(func() { close(release) })
+		h.advance(func() bool { return len(h.requests()) >= 2 })
+		Expect(h.logged("extra samples skipped")).To(Equal(1))
+		Expect(h.logged("export metrics")).To(Equal(0), "every tick exports the other samples")
+
+		start := time.Now()
+		h.stopEngine()
+		Expect(time.Since(start)).To(BeNumerically("<", 7*time.Second))
+	})
+
 	It("keeps running and logs once when Extra panics", func() {
 		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), httpFiles()) }, primary,
 			runOptions{extra: func(engine.Round) []queries.Sample { panic("extra broke") }})
@@ -284,6 +298,15 @@ var _ = Describe("Facts rounds", func() {
 		Eventually(func() int { return h.logged(`msg="configuration applied"`) }).Should(Equal(2))
 		h.advanceBy(time.Second, func() bool { return len(h.timersArmed()) >= before+3 })
 		Expect(h.timersArmed()[before : before+3]).To(Equal([]time.Duration{0, time.Second, 2 * time.Second}))
+	})
+
+	It("leave the failure log of a query named facts alone", func() {
+		files := httpFiles()
+		files["/mem/queries.yaml"] = "facts:\n  query: SELECT 1 AS n\n  metrics:\n    - n: {usage: GAUGE}\n"
+		h := run(func(url string) *memConfig { return newMemConfig(fastSettings(url), files) }, primary)
+		h.advanceBy(time.Second, func() bool { return len(h.roundTimes()) >= 5 })
+		Expect(h.loggedAll(`msg="query failed"`, `query=facts`)).To(Equal(1))
+		Expect(h.loggedAll(`msg="query recovered"`, `query=facts`)).To(BeZero())
 	})
 
 	It("keep earlyFactsGap after a round when runs that lose their connection ask for one", func() {

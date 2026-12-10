@@ -108,14 +108,14 @@ var _ = Describe("The event queue's backing array", Serial, func() {
 		Expect(q.Enqueue(records(10000))).To(BeTrue())
 
 		q.remove(6000)
-		Expect(q.head()).To(HaveLen(4000))
+		Expect(q.queued()).To(Equal(4000))
 		// At most the 4000 queued slots and a quarter more, plus 64 KiB of noise.
 		growth := int64(heapAlloc()) - int64(before)
 		Expect(growth).To(BeNumerically(">", 0))
 		Expect(growth).To(BeNumerically("<=", 5000*slot+64<<10))
 
 		Expect(q.Enqueue(records(1000))).To(BeTrue())
-		Expect(q.head()).To(HaveLen(5000))
+		Expect(q.queued()).To(Equal(5000))
 		growth = int64(heapAlloc()) - int64(before)
 		Expect(growth).To(BeNumerically(">", 0))
 		Expect(growth).To(BeNumerically("<=", 5000*slot+64<<10))
@@ -137,7 +137,7 @@ var _ = Describe("The event queue's backing array", Serial, func() {
 		// The array grows to 10000 slots: 9000 queued and 1000 spare.
 		Expect(q.Enqueue(records(1000, slot))).To(BeTrue())
 		q.remove(1000)
-		Expect(q.head()).To(HaveLen(8000))
+		Expect(q.queued()).To(Equal(8000))
 		Expect(q.held()).To(Equal(10000 * slot))
 		growth := int64(heapAlloc()) - int64(before)
 		Expect(growth).To(BeNumerically(">", 0))

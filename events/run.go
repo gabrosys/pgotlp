@@ -40,7 +40,6 @@ type Run struct {
 	ts      int // the index of the timestamp column
 	rows    int // read so far
 	bytes   int // the sizes of Records
-	buf     []byte
 }
 
 // Columns checks the result's columns before the first row: each name once and valid UTF-8, and the
@@ -138,22 +137,23 @@ func (r *Run) eventTime(src []byte) (at time.Time, ok bool, err error) {
 	return t.Time.UTC(), true, nil
 }
 
-// hash covers every column name and raw value of a row, each with its length.
+// hash covers every column name and raw value of a row, each with its length. maphash.Hash writes never fail.
 func (r *Run) hash(raw [][]byte) uint64 {
-	b := r.buf[:0]
+	var h maphash.Hash
+	h.SetSeed(seed)
+	var n [binary.MaxVarintLen64]byte
 	for i, v := range raw {
-		b = binary.AppendUvarint(b, uint64(len(r.fields[i].Name)))
-		b = append(b, r.fields[i].Name...)
+		_, _ = h.Write(binary.AppendUvarint(n[:0], uint64(len(r.fields[i].Name))))
+		_, _ = h.WriteString(r.fields[i].Name)
 		if v == nil {
-			b = append(b, 0)
+			_ = h.WriteByte(0)
 			continue
 		}
-		b = append(b, 1)
-		b = binary.AppendUvarint(b, uint64(len(v)))
-		b = append(b, v...)
+		_ = h.WriteByte(1)
+		_, _ = h.Write(binary.AppendUvarint(n[:0], uint64(len(v))))
+		_, _ = h.Write(v)
 	}
-	r.buf = b
-	return maphash.Bytes(seed, b)
+	return h.Sum64()
 }
 
 // record converts one row whose event time is at, and returns the length of its body's JSON encoding.
