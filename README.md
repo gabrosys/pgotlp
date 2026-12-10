@@ -134,7 +134,7 @@ logs:
     - sqlstates: ["28"]   # authentication failures
 ```
 
-pgotlp reads the files without a database connection, so it also gets the entries written while the server refuses connections. The string literal after `PASSWORD` and the value of `password=` in a connection string are replaced with `xxxxx`. A password in any other text is sent as written; `logs.dropFields` leaves out whole fields.
+pgotlp reads the files without a database connection, so it also gets the entries written while the server refuses connections. The string literal after `PASSWORD` or `SSLPASSWORD`, the value of `password=` or `sslpassword=` in a connection string and the password of a `postgresql://` or `postgres://` URI are replaced with `xxxxx`. A password in any other text is sent as written; `logs.dropFields` leaves out whole fields.
 
 ### Settings from your own store
 

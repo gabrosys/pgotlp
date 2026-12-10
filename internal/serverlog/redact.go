@@ -7,37 +7,49 @@ import (
 // mask replaces a redacted password.
 const mask = "xxxxx"
 
-// keyword is the word redaction looks for, in any case.
+// keyword is the word redaction looks for, in any case, alone or after "ssl".
 const keyword = "password"
 
-// redact replaces the string literal after the keyword PASSWORD, with the comments before it, and the value of
-// password= in a connection string, with mask. It returns s itself when nothing matches, and runs in time linear in len(s).
+// uriSchemes start the connection URIs libpq reads.
+var uriSchemes = [...]string{"postgresql://", "postgres://"}
+
+// redact replaces with mask the string literal after the keyword PASSWORD or SSLPASSWORD, with the comments
+// before it, the value of password= or sslpassword= in a connection string, and the password of a postgresql://
+// or postgres:// URI. It returns s itself when nothing matches, and runs in time linear in len(s).
 func redact(s string) string {
 	var b strings.Builder
-	done := 0 // s[:done] is in b
-	for i := 0; i+len(keyword) <= len(s); i++ {
-		if !strings.EqualFold(s[i:i+len(keyword)], keyword) || i > 0 && isIdent(s[i-1]) {
-			continue
-		}
-		j := i + len(keyword)
-		if j < len(s) && isIdent(s[j]) {
-			continue
-		}
-		j = skipSpace(s, j)
+	done := 0    // s[:done] is in b
+	uriStop := 0 // a URI that starts before uriStop has no password
+	for i := 0; i < len(s); i++ {
 		var start, end int
-		if j < len(s) && s[j] == '=' {
-			start = skipSpace(s, j+1)
-			end = connValueEnd(s, start)
-		} else {
-			lit := skipComments(s, j)
-			start, end = j, literalEnd(s, lit)
-			if end == lit {
-				i = lit - 1 // a keyword in the comments skipped is not looked at again: the scan stays linear
+		switch n := uriScheme(s, i); {
+		case n > 0:
+			if i < uriStop {
 				continue
 			}
-		}
-		if end == start {
+			var ok bool
+			if start, end, ok = uriPassword(s, i+n); !ok {
+				uriStop = end
+				continue
+			}
+		case !keywordAt(s, i):
 			continue
+		default:
+			j := skipSpace(s, i+len(keyword))
+			if j < len(s) && s[j] == '=' {
+				start = skipSpace(s, j+1)
+				end = connValueEnd(s, start)
+			} else {
+				lit := skipComments(s, j)
+				start, end = j, literalEnd(s, lit)
+				if end == lit {
+					i = lit - 1 // a keyword in the comments skipped is not looked at again: the scan stays linear
+					continue
+				}
+			}
+			if end == start {
+				continue
+			}
 		}
 		b.WriteString(s[done:start])
 		b.WriteString(mask)
@@ -49,6 +61,48 @@ func redact(s string) string {
 	}
 	b.WriteString(s[done:])
 	return b.String()
+}
+
+// keywordAt reports whether the keyword, as a word of its own or after "ssl", is at s[i:].
+func keywordAt(s string, i int) bool {
+	j := i + len(keyword)
+	if j > len(s) || !strings.EqualFold(s[i:j], keyword) || j < len(s) && isIdent(s[j]) {
+		return false
+	}
+	if i >= 3 && strings.EqualFold(s[i-3:i], "ssl") {
+		i -= 3
+	}
+	return i == 0 || !isIdent(s[i-1])
+}
+
+// uriScheme returns the length of the URI scheme at s[i:], in any case, or 0.
+func uriScheme(s string, i int) int {
+	for _, scheme := range uriSchemes {
+		if len(s)-i >= len(scheme) && strings.EqualFold(s[i:i+len(scheme)], scheme) {
+			return len(scheme)
+		}
+	}
+	return 0
+}
+
+// uriPassword returns the password of the URI whose authority starts at s[i:]: the bytes between the first ':'
+// and the '@' that ends the user info, the first '@' before a '/' as libpq reads it. The search also stops at a
+// quote that can close an SQL literal. Without a password ok is false and end is where the search stopped.
+func uriPassword(s string, i int) (start, end int, ok bool) {
+	colon := -1
+	for j := i; j < len(s); j++ {
+		switch {
+		case s[j] == '@':
+			return colon + 1, j, colon >= 0 && colon+1 < j
+		case strings.HasPrefix(s[j:], "''"):
+			j++ // a quote doubled in an SQL literal
+		case s[j] == '/' || s[j] == '\'' && closesLiteral(s, j+1):
+			return j, j, false
+		case s[j] == ':' && colon < 0:
+			colon = j
+		}
+	}
+	return len(s), len(s), false
 }
 
 // literalEnd returns the end of the SQL string literal at s[i:]: '...', E'...', U&'...' or a dollar-quoted
