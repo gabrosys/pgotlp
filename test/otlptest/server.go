@@ -43,8 +43,8 @@ type Request struct {
 	Header          http.Header // HTTP headers, or gRPC metadata
 	ContentEncoding string      // HTTP Content-Encoding, or the gRPC grpc-encoding
 	ClientCerts     []*x509.Certificate
-	Metrics         *colmetricpb.ExportMetricsServiceRequest // nil when the body did not decode or held logs
-	Logs            *collogpb.ExportLogsServiceRequest       // nil when the body did not decode or held metrics
+	Metrics         *colmetricpb.ExportMetricsServiceRequest // nil when the request held logs
+	Logs            *collogpb.ExportLogsServiceRequest       // nil when the request held metrics
 	Size            int                                      // bytes of the request before compression
 	Received        time.Time
 }
@@ -241,7 +241,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	logs := strings.HasSuffix(r.URL.Path, "/v1/logs")
 	if err := decodeHTTP(r, &req, logs); err != nil {
+		// Not a delivery: a count of requests never includes a body that does not decode.
 		s.note(err)
+		http.Error(w, "otlptest: "+err.Error(), http.StatusBadRequest)
+		return
 	}
 	resp := s.record(req)
 	s.wait(r.Context(), resp)
