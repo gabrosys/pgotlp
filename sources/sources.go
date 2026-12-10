@@ -215,9 +215,12 @@ func hashEntries[Q any](entries []EntryOf[Q]) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// redactedParseError describes a YAML error by its line numbers only: the library's messages quote the
-// content they failed on.
+// redactedParseError describes a YAML error by its line numbers only, and an event queries file out of bounds
+// without its keys and values: the messages of both quote the content.
 func redactedParseError(err error) error {
+	if errors.Is(err, errEventBounds) {
+		return errors.New("invalid event queries: a key or field is out of bounds")
+	}
 	var lines []string
 	add := func(l int) {
 		if l > 0 {
@@ -235,8 +238,8 @@ func redactedParseError(err error) error {
 		add(one.Mark.Line)
 	}
 	if len(lines) == 0 {
-		return errors.New("parse user queries: invalid YAML")
+		return errors.New("parse queries: invalid YAML")
 	}
 
-	return fmt.Errorf("parse user queries: invalid YAML at line %s", strings.Join(lines, ", "))
+	return fmt.Errorf("parse queries: invalid YAML at line %s", strings.Join(lines, ", "))
 }

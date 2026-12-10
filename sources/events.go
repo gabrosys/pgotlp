@@ -33,6 +33,9 @@ const (
 
 var eventKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
 
+// errEventBounds wraps the violations of an event queries file that parses.
+var errEventBounds = errors.New("invalid event queries")
+
 // parseEventQueries decodes an event queries file, ignoring unknown keys, and rejects keys, counts,
 // intervals and tolerances out of bounds; all violations come joined.
 func parseEventQueries(content []byte) (map[string]EventQuery, error) {
@@ -79,7 +82,7 @@ func parseEventQueries(content []byte) (map[string]EventQuery, error) {
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		return nil, fmt.Errorf("invalid event queries: %w", err)
+		return nil, fmt.Errorf("%w: %w", errEventBounds, err)
 	}
 
 	return result, nil
