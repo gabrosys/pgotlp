@@ -939,7 +939,7 @@ var _ = Describe("Logs export", func() {
 			h.cancel()
 			Eventually(h.done, 2*time.Second).Should(Receive(BeNil()))
 			h.cancel = nil
-			Expect(time.Since(start)).To(BeNumerically("<", 500*time.Millisecond+time.Second))
+			Expect(time.Since(start)).To(BeNumerically("<", 500*time.Millisecond+300*time.Millisecond))
 			reqs := srv.Requests()
 			Expect(reqs).To(HaveLen(1))
 			Expect(bodyIDs(reqs)).To(Equal([]int{0}))

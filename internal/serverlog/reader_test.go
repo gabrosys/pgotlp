@@ -749,7 +749,7 @@ var _ = Describe("Reader", func() {
 		start := time.Now()
 		stop()
 		// 2 s of stopWait, and room for the race detector on a slow machine.
-		Expect(time.Since(start)).To(BeNumerically("<=", 2*time.Second+time.Second))
+		Expect(time.Since(start)).To(BeNumerically("<=", 2*time.Second+500*time.Millisecond))
 	})
 
 	It("one stuck poll at a time", func() {
