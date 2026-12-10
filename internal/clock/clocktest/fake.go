@@ -8,7 +8,7 @@ import (
 	"github.com/gabrosys/pgotlp/internal/clock"
 )
 
-// Fake is a clock.Clock whose time moves only with Step and SetTime, which fire the timers that are due.
+// Fake is a clock.Clock whose time moves only with Step, which fires the timers that are due.
 type Fake struct {
 	mu      sync.RWMutex // guards now and waiters
 	now     time.Time
@@ -28,7 +28,7 @@ func (f *Fake) Now() time.Time {
 // Since returns the fake time minus t.
 func (f *Fake) Since(t time.Time) time.Duration { return f.Now().Sub(t) }
 
-// NewTimer returns a timer that fires at the first Step or SetTime that reaches now + d.
+// NewTimer returns a timer that fires at the first Step that reaches now + d.
 func (f *Fake) NewTimer(d time.Duration) clock.Timer {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -44,21 +44,11 @@ func (f *Fake) Step(d time.Duration) {
 	f.setLocked(f.now.Add(d))
 }
 
-// SetTime moves the time to t.
-func (f *Fake) SetTime(t time.Time) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.setLocked(t)
-}
-
 // HasWaiters reports whether a timer is armed.
-func (f *Fake) HasWaiters() bool { return f.Waiters() > 0 }
-
-// Waiters returns the number of armed timers.
-func (f *Fake) Waiters() int {
+func (f *Fake) HasWaiters() bool {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	return len(f.waiters)
+	return len(f.waiters) > 0
 }
 
 func (f *Fake) setLocked(t time.Time) {
@@ -90,16 +80,6 @@ func (t *timer) Stop() bool {
 	t.f.mu.Lock()
 	defer t.f.mu.Unlock()
 	return t.remove()
-}
-
-// Reset arms the timer for now + d and reports whether it was armed.
-func (t *timer) Reset(d time.Duration) bool {
-	t.f.mu.Lock()
-	defer t.f.mu.Unlock()
-	active := t.remove()
-	t.at = t.f.now.Add(d)
-	t.f.waiters = append(t.f.waiters, t)
-	return active
 }
 
 // remove drops t from the waiters; call with the lock held.
