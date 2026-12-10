@@ -18,7 +18,7 @@ func BenchmarkEarliest(b *testing.B) {
 			p.Jobs = append(p.Jobs, planner.Job{Query: "q" + strconv.Itoa(q), Database: "db" + strconv.Itoa(d), Interval: time.Hour})
 		}
 	}
-	s := New(rand.New(rand.NewPCG(1, 2)), func(context.Context, planner.Job) {}, func(planner.Job, int) {})
+	s := New(rand.New(rand.NewPCG(1, 2)), func(context.Context, planner.Job) {}, func(planner.Job, int) {}) //nolint:gosec // seeded jitter for the benchmark
 	s.Update(p)
 	for b.Loop() {
 		s.mu.Lock()
