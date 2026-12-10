@@ -171,6 +171,17 @@ func (c *memConfig) set(f func()) {
 	f()
 }
 
+// setFile replaces the file name and notifies the watch, once there is one.
+func (c *memConfig) setFile(name, content string) {
+	c.mu.Lock()
+	c.files[name] = content
+	notify := c.notify
+	c.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+}
+
 func (c *memConfig) settingsCalls() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -824,7 +835,7 @@ var _ = Describe("An engine on an in-memory Config", func() {
 		h := run(func(url string) *memConfig { return newMemConfig(httpSettings(url), httpFiles()) }, primary)
 		alpha := map[string]string{"query": "alpha"}
 		h.advance(h.has("pgotlp_query_interval_seconds", alpha, 30))
-		loads := map[string]string{"source": "mem"}
+		loads := map[string]string{"source": "mem", "outcome": "ok"}
 		before, _ := h.lastValue("pgotlp_config_loads_total", loads)
 
 		for _, reason := range []string{"reason one", "reason one", "reason two", "reason two", "reason one"} {
@@ -842,6 +853,10 @@ var _ = Describe("An engine on an in-memory Config", func() {
 		h.advance(h.has("pgotlp_query_interval_seconds", alpha, 30))
 		after, _ := h.lastValue("pgotlp_config_loads_total", loads)
 		Expect(after).To(Equal(before), "a not-ready input counts no load, and the same settings load nothing")
+		for _, outcome := range []string{"error", "denied"} {
+			_, counted := h.lastValue("pgotlp_config_loads_total", map[string]string{"source": "mem", "outcome": outcome})
+			Expect(counted).To(BeFalse(), outcome)
+		}
 		Expect(h.logged(`msg="configuration applied"`)).To(Equal(1), "the configuration in force was kept")
 	})
 
@@ -869,12 +884,13 @@ var _ = Describe("An engine on an in-memory Config", func() {
 		Expect(h.logged("reason two")).To(Equal(1))
 		Expect(h.cfg.Files()).To(BeEmpty())
 
+		// Each step leaves the export loop time to export, so a tick does not miss its deadline.
 		idle := len(h.requests())
 		for range 30 {
 			h.clk.Step(100 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
-		Consistently(func() int { return len(h.requests()) }).WithTimeout(300*time.Millisecond).
-			Should(BeNumerically("<=", idle+1), "the export loop stops; one export may have been in flight")
+		Expect(len(h.requests())).To(BeNumerically("<=", idle+1), "the export loop stops; one export may have been in flight")
 
 		hold.Store(true)
 		h.cfg.set(func() { h.cfg.noConfig = "" })
@@ -1093,7 +1109,9 @@ var _ = Describe("An engine on an in-memory Config", func() {
 		h.advance(func() bool { return len(h.roundTimes()) >= 2 })
 		rounds := h.roundTimes()
 		wait := engine.FactsWait(1, 30*time.Second)
-		Expect(rounds[1].Sub(rounds[0])).To(And(BeNumerically(">=", wait), BeNumerically("<", wait+200*time.Millisecond)))
+		// The fake clock runs ahead of the engine, so the gap gets a lower bound and the timer its exact value.
+		Expect(rounds[1].Sub(rounds[0])).To(BeNumerically(">=", wait))
+		Expect(h.timersArmed()).To(ContainElement(wait))
 		h.advance(h.has("up", map[string]string{"instance": "mem"}, 1))
 
 		n := h.cfg.settingsCalls()
@@ -1108,9 +1126,11 @@ var _ = Describe("An engine on an in-memory Config", func() {
 			})
 		h.advance(func() bool { return len(h.roundTimes()) >= 4 })
 		gotGaps := gaps(h.roundTimes())
-		for i, wait := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
-			Expect(gotGaps[i]).To(And(BeNumerically(">=", wait), BeNumerically("<", wait+200*time.Millisecond)), "gap %d", i)
+		waits := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+		for i, wait := range waits {
+			Expect(gotGaps[i]).To(BeNumerically(">=", wait), "gap %d", i)
 		}
+		Expect(h.timersArmed()).To(ContainElements(waits))
 	})
 
 	It("gives Extra a failed round when a facts round panics", func() {
@@ -1134,7 +1154,9 @@ var _ = Describe("An engine on an in-memory Config", func() {
 			return c
 		}, unreachable)
 		Eventually(func() int { return h.logged("recovered from a panic") }).Should(Equal(1))
-		h.clk.Step(5 * time.Second)
+		h.clk.Step(4900 * time.Millisecond)
+		Consistently(h.cfg.watchCalls, 100*time.Millisecond).Should(Equal(1))
+		h.clk.Step(100 * time.Millisecond)
 		Eventually(h.cfg.watching).Should(BeTrue())
 		Expect(h.cfg.watchCalls()).To(Equal(2))
 	})

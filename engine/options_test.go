@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/fs"
+	"log"
 	"log/slog"
 	"os"
 	"sync"
@@ -23,67 +23,15 @@ import (
 	"github.com/gabrosys/pgotlp/test/otlptest"
 )
 
-// mapConfig is an in-memory engine.Config: fixed settings and files served from a map, no watch backend.
-type mapConfig struct {
-	mu     sync.Mutex // guards doc, files and notify
-	doc    string
-	files  map[string]string
-	notify func()
-}
-
-func (*mapConfig) Name() string { return "memory" }
-
-func (c *mapConfig) Settings() (settings.Settings, []byte, error) {
-	c.mu.Lock()
-	doc := c.doc
-	c.mu.Unlock()
-	s, err := settings.Parse([]byte(doc), "/")
-	return s, []byte(doc), err
-}
-
-func (c *mapConfig) ReadFile(name string) ([]byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	data, ok := c.files[name]
-	if !ok {
-		return nil, fmt.Errorf("read %s: %w", name, fs.ErrNotExist)
-	}
-	return []byte(data), nil
-}
-
-// Watch notifies once and then whenever set changes a file.
-func (c *mapConfig) Watch(ctx context.Context, _ func() []string, notify func()) error {
-	c.mu.Lock()
-	c.notify = notify
-	c.mu.Unlock()
-	notify()
-	<-ctx.Done()
-	return nil
-}
-
-func (*mapConfig) Sensitive(string) bool { return false }
-
-// set replaces the file name and notifies the watch.
-func (c *mapConfig) set(name, content string) {
-	c.mu.Lock()
-	c.files[name] = content
-	notify := c.notify
-	c.mu.Unlock()
-	if notify != nil {
-		notify()
-	}
-}
-
 // gaugeQuery is a queries file with the gauge query key.
 func gaugeQuery(key string) string {
 	return key + ":\n  query: SELECT 1 AS n\n  metrics:\n    - n: {usage: GAUGE}\n"
 }
 
-// newMapConfig serves settings that export to srv every second, the queries file /q.yaml with query
+// newServingConfig is a memConfig with settings that export to srv every second, the queries file /q.yaml with query
 // alpha and the event queries file /ev.yaml with event query ev.
-func newMapConfig(srv *otlptest.Server) *mapConfig {
-	return &mapConfig{
-		doc: fmt.Sprintf(`postgres: {host: 127.0.0.1, port: 1, user: monitor}
+func newServingConfig(srv *otlptest.Server) *memConfig {
+	return newMemConfig(fmt.Sprintf(`postgres: {host: 127.0.0.1, port: 1, user: monitor}
 planInterval: 1s
 defaultInterval: 1s
 sources: [/q.yaml]
@@ -94,9 +42,7 @@ events:
   endpoint: %[1]s/v1/logs
   exportInterval: 1s
   sources: [/ev.yaml]
-`, srv.URL),
-		files: map[string]string{"/q.yaml": gaugeQuery("alpha"), "/ev.yaml": eventQueries("ev")},
-	}
+`, srv.URL), map[string]string{"/q.yaml": gaugeQuery("alpha"), "/ev.yaml": eventQueries("ev")})
 }
 
 // syncBuffer is a bytes.Buffer safe for concurrent use.
@@ -133,7 +79,7 @@ func startEngine(o engine.Options) (stop func() error) {
 		})
 		return err
 	}
-	DeferCleanup(func() { _ = stop() })
+	DeferCleanup(func() { Expect(stop()).To(Succeed()) })
 	return stop
 }
 
@@ -142,9 +88,9 @@ var _ = Describe("Options.Logger", func() {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
 		var buf syncBuffer
-		startEngine(engine.Options{Config: newMapConfig(srv), Logger: slog.New(slog.NewTextHandler(&buf, nil))})
+		startEngine(engine.Options{Config: newServingConfig(srv), Logger: slog.New(slog.NewTextHandler(&buf, nil))})
 
-		Eventually(buf.String).Should(And(ContainSubstring(`msg="starting the metrics engine"`), ContainSubstring("config=memory")))
+		Eventually(buf.String).Should(And(ContainSubstring(`msg="starting the metrics engine"`), ContainSubstring("config=mem")))
 	})
 
 	It("discards every record when nil, and nothing reaches stderr", func() {
@@ -152,19 +98,25 @@ var _ = Describe("Options.Logger", func() {
 		DeferCleanup(srv.Close)
 		r, w, err := os.Pipe()
 		Expect(err).NotTo(HaveOccurred())
-		stderr := os.Stderr
+		// The log package's default logger, behind slog.Default, keeps the os.Stderr it was built with.
+		stderr, logOut := os.Stderr, log.Writer()
 		os.Stderr = w
-		DeferCleanup(func() { os.Stderr = stderr })
+		log.SetOutput(w)
+		DeferCleanup(func() {
+			os.Stderr = stderr
+			log.SetOutput(logOut)
+		})
 		captured := make(chan []byte, 1)
 		go func() {
 			data, _ := io.ReadAll(r)
 			captured <- data
 		}()
 
-		stop := startEngine(engine.Options{Config: newMapConfig(srv)})
+		stop := startEngine(engine.Options{Config: newServingConfig(srv)})
 		Eventually(func() int { return len(srv.Requests()) }).WithTimeout(10 * time.Second).Should(BeNumerically(">=", 2))
 		Expect(stop()).To(Succeed())
 		os.Stderr = stderr
+		log.SetOutput(logOut)
 		Expect(w.Close()).To(Succeed())
 		Expect(string(<-captured)).To(BeEmpty())
 	})
@@ -210,7 +162,7 @@ var _ = Describe("An in-memory Config", func() {
 	It("serves the settings and the queries files, and a change through its Watch callback reloads", func() {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
-		cfg := newMapConfig(srv)
+		cfg := newServingConfig(srv)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
@@ -236,7 +188,7 @@ var _ = Describe("An in-memory Config", func() {
 		Eventually(has("pgotlp_query_interval_seconds", "alpha")).WithTimeout(10 * time.Second).Should(BeTrue())
 		Eventually(has("pgotlp_event_runs_total", "ev")).WithTimeout(10 * time.Second).Should(BeTrue())
 
-		cfg.set("/q.yaml", gaugeQuery("alpha")+gaugeQuery("gamma"))
+		cfg.setFile("/q.yaml", gaugeQuery("alpha")+gaugeQuery("gamma"))
 		Eventually(has("pgotlp_query_interval_seconds", "gamma")).WithTimeout(10 * time.Second).Should(BeTrue())
 	})
 })
@@ -245,7 +197,7 @@ var _ = Describe("Options.ReservedPrefixes", func() {
 	It("disables a query whose metric names start with a reserved prefix", func() {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
-		cfg := newMapConfig(srv)
+		cfg := newServingConfig(srv)
 		cfg.files["/q.yaml"] = gaugeQuery("otel_x")
 		var buf syncBuffer
 		startEngine(engine.Options{
@@ -262,7 +214,7 @@ var _ = Describe("Options.Queries", func() {
 	It("loads its queries before the sources, and a source query of the same key replaces one", func() {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
-		cfg := newMapConfig(srv)
+		cfg := newServingConfig(srv)
 		base, err := queries.Parse([]byte(gaugeQuery("base")))
 		Expect(err).NotTo(HaveOccurred())
 		ctx, cancel := context.WithCancel(context.Background())
@@ -299,7 +251,7 @@ var _ = Describe("Options.Queries", func() {
 		Expect(sources).To(ContainElement("builtin"))
 
 		since := time.Now()
-		cfg.set("/q.yaml", gaugeQuery("alpha")+"base:\n  query: SELECT 2 AS n\n  cache_seconds: 7\n  metrics:\n    - n: {usage: GAUGE}\n")
+		cfg.setFile("/q.yaml", gaugeQuery("alpha")+"base:\n  query: SELECT 2 AS n\n  cache_seconds: 7\n  metrics:\n    - n: {usage: GAUGE}\n")
 		Eventually(found(since, 7)).WithTimeout(10 * time.Second).Should(BeTrue())
 	})
 })
