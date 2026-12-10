@@ -26,13 +26,13 @@ type RunFunc func(ctx context.Context, job planner.Job)
 // SkipFunc reports that missed runs of job fell due while a run was in progress.
 type SkipFunc func(job planner.Job, missed int)
 
-// jobKey names a job; an event query and a metric query may share a key.
+// jobKey names a job of one database; an event query and a metric query may share a key.
 type jobKey struct {
-	query, database string
-	event           bool
+	query string
+	event bool
 }
 
-func keyOf(j planner.Job) jobKey { return jobKey{j.Query, j.Database, j.Event != nil} }
+func keyOf(j planner.Job) jobKey { return jobKey{j.Query, j.Event != nil} }
 
 type entry struct {
 	job planner.Job
@@ -53,7 +53,7 @@ type Scheduler struct {
 
 	mu      sync.Mutex // guards every field below, including rnd
 	rnd     *rand.Rand
-	jobs    map[jobKey]*entry
+	jobs    map[string]map[jobKey]*entry // by database
 	workers map[string]*worker
 	ctx     context.Context // set by Run and used to start workers from Update
 	started bool
@@ -66,7 +66,7 @@ func New(rnd *rand.Rand, run RunFunc, skip SkipFunc) *Scheduler {
 		rnd:     rnd,
 		run:     run,
 		skip:    skip,
-		jobs:    map[jobKey]*entry{},
+		jobs:    map[string]map[jobKey]*entry{},
 		workers: map[string]*worker{},
 	}
 }
@@ -78,24 +78,29 @@ func (s *Scheduler) Update(p planner.Plan) {
 	defer s.mu.Unlock()
 
 	now := clock.Now()
-	next := make(map[jobKey]*entry, len(p.Jobs))
+	next := map[string]map[jobKey]*entry{}
 	touched := map[string]struct{}{}
 	for _, j := range p.Jobs {
 		if j.Interval <= 0 {
 			continue
 		}
 		k := keyOf(j)
-		if old, ok := s.jobs[k]; ok && old.job.Interval == j.Interval && old.job.Fingerprint == j.Fingerprint {
+		if next[j.Database] == nil {
+			next[j.Database] = map[jobKey]*entry{}
+		}
+		if old, ok := s.jobs[j.Database][k]; ok && old.job.Interval == j.Interval && old.job.Fingerprint == j.Fingerprint {
 			old.job = j
-			next[k] = old
+			next[j.Database][k] = old
 			continue
 		}
-		next[k] = &entry{job: j, due: now.Add(s.randDuration(min(j.Interval, MaxInitialDelay)))}
+		next[j.Database][k] = &entry{job: j, due: now.Add(s.randDuration(min(j.Interval, MaxInitialDelay)))}
 		touched[j.Database] = struct{}{}
 	}
-	for k, old := range s.jobs {
-		if next[k] != old {
-			touched[k.database] = struct{}{}
+	for db, jobs := range s.jobs {
+		for k, old := range jobs {
+			if next[db][k] != old {
+				touched[db] = struct{}{}
+			}
 		}
 	}
 	s.jobs = next
@@ -106,7 +111,7 @@ func (s *Scheduler) Update(p planner.Plan) {
 	for db := range touched {
 		if w, ok := s.workers[db]; ok {
 			w.poke()
-		} else if s.hasJobs(db) {
+		} else if len(s.jobs[db]) > 0 {
 			s.spawn(db)
 		}
 	}
@@ -118,11 +123,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	s.mu.Lock()
 	s.started = true
 	s.ctx = ctx
-	dbs := map[string]struct{}{}
-	for k := range s.jobs {
-		dbs[k.database] = struct{}{}
-	}
-	for db := range dbs {
+	for db := range s.jobs {
 		s.spawn(db)
 	}
 	s.mu.Unlock()
@@ -156,22 +157,10 @@ func (s *Scheduler) spawn(db string) {
 	go s.work(s.ctx, db, w)
 }
 
-func (s *Scheduler) hasJobs(db string) bool {
-	for k := range s.jobs {
-		if k.database == db {
-			return true
-		}
-	}
-	return false
-}
-
 // earliest returns the entry of db that is due first, ties broken by query name. Call with mu held.
 func (s *Scheduler) earliest(db string) *entry {
 	var best *entry
-	for k, e := range s.jobs {
-		if k.database != db {
-			continue
-		}
+	for _, e := range s.jobs[db] {
 		if best == nil || e.due.Before(best.due) || (e.due.Equal(best.due) && e.job.Query < best.job.Query) {
 			best = e
 		}
@@ -243,7 +232,7 @@ func (s *Scheduler) exit(db string) {
 func (s *Scheduler) reschedule(e *entry, due, start, end time.Time) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.jobs[keyOf(e.job)] != e {
+	if s.jobs[e.job.Database][keyOf(e.job)] != e {
 		return 0
 	}
 	interval := e.job.Interval
