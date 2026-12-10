@@ -17,6 +17,10 @@ The settings bound the engine's memory, connections, series and time; each bound
 - Panic log: at most 1024 sites remembered ([engine.md](engine.md#execution)).
 - Time: every statement has `statement_timeout` and a context deadline, every connect a 5 s timeout, every facts round a deadline, every export attempt `exporter.timeout`, and every retry sequence ends within its export interval.
 
+## Not bounded
+
+- Histogram buckets: the snapshot keeps every bound a histogram row returns, so `limits.maxSeriesTotal` bounds the number of series but not their size. The queries files are trusted, and their authors keep the bucket arrays short.
+
 ## Cost per run
 
 Each run and each facts round opens and closes one connection. Each database has one worker, which runs its queries one at a time, without pipelined batches.
