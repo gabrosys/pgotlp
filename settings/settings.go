@@ -115,8 +115,8 @@ type Events struct {
 }
 
 // EventsExporter returns the events exporter's settings: events.endpoint, events.exportInterval and the
-// exporter's TLS, with the connection settings of s.Events or, where those are empty, the exporter's
-// (Events). s.Events must not be nil.
+// exporter's TLS; the protocol, compression and headers file of s.Events, or the exporter's where empty; and the
+// timeout of s.Events, or DefaultExporterTimeout of the export interval when zero. s.Events must not be nil.
 func (s Settings) EventsExporter() Exporter {
 	ev := s.Events
 	return s.signalExporter(Exporter{
@@ -168,7 +168,7 @@ type EventLimits struct {
 
 // Logs configures the reading of the server's jsonlog files and their export.
 type Logs struct {
-	Directory            string        `yaml:"directory"` // relative to the settings file's directory
+	Directory            string        `yaml:"directory"` // Parse resolves a relative path against the settings file's directory
 	Files                string        `yaml:"files"`     // path.Match pattern of the file names
 	PollInterval         time.Duration `yaml:"pollInterval"`
 	Include              []LogRule     `yaml:"include"` // empty: every entry
@@ -551,7 +551,8 @@ func plaintext(endpoint string) bool {
 	return err == nil && u.Scheme == "http"
 }
 
-// CheckExporterTimeout checks the per-attempt timeout against the export interval. The error holds no value.
+// CheckExporterTimeout checks the per-attempt timeout against the export interval. The error message gives half
+// the interval.
 func CheckExporterTimeout(timeout, interval time.Duration) error {
 	if timeout <= 0 || timeout > interval/2 {
 		return fmt.Errorf("must be above 0 and at most half of the export interval (%s)", interval/2)
