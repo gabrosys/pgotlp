@@ -42,7 +42,7 @@ type harness struct {
 	skips []skipRecord
 
 	cancel context.CancelFunc
-	done   chan error
+	done   chan struct{}
 }
 
 func newHarness() *harness {
@@ -75,14 +75,17 @@ func seeded() *rand.Rand {
 func (h *harness) start() {
 	var ctx context.Context
 	ctx, h.cancel = context.WithCancel(context.Background())
-	h.done = make(chan error, 1)
-	go func() { h.done <- h.s.Run(ctx) }()
+	h.done = make(chan struct{})
+	go func() {
+		h.s.Run(ctx)
+		close(h.done)
+	}()
 }
 
 func (h *harness) stop() {
 	if h.cancel != nil {
 		h.cancel()
-		Eventually(h.done).Should(Receive(Succeed()))
+		Eventually(h.done).Should(BeClosed())
 		h.cancel = nil
 	}
 }
@@ -615,7 +618,7 @@ var _ = Describe("Scheduler", func() {
 		// A one-nanosecond interval draws a due time of now.
 		h.s.Update(plan(job("a", "qa", 10*time.Second), job("b", "qb", time.Nanosecond)))
 		close(release)
-		Eventually(h.done).Should(Receive(Succeed()))
+		Eventually(h.done).Should(BeClosed())
 		h.cancel = nil
 
 		Expect(h.runsOf("qb")).To(BeEmpty())
@@ -645,7 +648,7 @@ var _ = Describe("Scheduler", func() {
 		Consistently(h.done, 50*time.Millisecond).ShouldNot(Receive())
 
 		close(release)
-		Eventually(h.done).Should(Receive(Succeed()))
+		Eventually(h.done).Should(BeClosed())
 		h.cancel = nil
 	})
 })

@@ -73,8 +73,9 @@ type Options struct {
 	Config Config
 	// Logger receives the engine's records; nil discards them.
 	Logger *slog.Logger
-	// Resource returns the resource of every exported metric and event; nil, or a nil result, means an empty
-	// resource. The engine calls it at start and at every reload, and rebuilds the exporters when its attributes change.
+	// Resource returns the resource of every exported metric, event and server log record; nil, or a nil result,
+	// means an empty resource. The engine calls it at start and at every reload, and rebuilds the exporters when its
+	// attributes change.
 	Resource func() *resource.Resource
 	// Rand seeds the jitter of the scheduler and the export loops; nil means a random seed.
 	Rand *rand.Rand
@@ -221,7 +222,7 @@ type readerRun struct {
 	spec   readerSpec
 }
 
-// loopRun is a running export loop.
+// loopRun is a running export loop or server log reader.
 type loopRun struct {
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -335,9 +336,7 @@ func (e *engine) run(ctx context.Context) {
 	schedDone := make(chan struct{})
 	go func() {
 		defer close(schedDone)
-		if err := e.sched.Run(schedCtx); err != nil {
-			logger.Error("run the scheduler", "error", err)
-		}
+		e.sched.Run(schedCtx)
 	}()
 	watchDone := make(chan struct{})
 	go func() {
@@ -430,18 +429,18 @@ func watchKind(err error) int {
 	return 2
 }
 
-// shutdown stops the export loop, the scheduler, the pool, the watch and the meter provider.
+// shutdown stops the export loops, the scheduler, the server log reader and the pool, waits for the watch and
+// shuts the meter provider down.
 func (e *engine) shutdown(ctx context.Context, stopSched context.CancelFunc, schedDone, watchDone <-chan struct{}) {
 	logger := logctx.From(ctx)
 	ctx = context.WithoutCancel(ctx)
 	stopTimer(&e.factsTimer)
 	stopTimer(&e.earlyTimer)
 
-	e.stopLoop()
+	stopRun(&e.loop)
 	stopSched()
 	<-schedDone
-	// After the scheduler, so the last export takes the records of the last runs.
-	stopRun(&e.eventLoop)
+	e.stopEvents()
 	e.stopLogs()
 	if r := e.setRunner(nil); r != nil {
 		r.pool.Close()
@@ -515,7 +514,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 		if exp, err = newExporter(ctx, s.Exporter, e.cfg.ReadFile); err != nil {
 			return fmt.Errorf("create the exporter: %w", err)
 		}
-		// exp is still set only when a panic stops apply before the export loop takes it.
+		// exp is still set when apply fails or panics before the export loop takes it.
 		defer func() {
 			if exp != nil {
 				shutdownExporter(ctx, exp)
@@ -528,7 +527,7 @@ func (e *engine) apply(ctx context.Context, prev, next *configuration) error {
 		if logExp, err = newEventsExporter(ctx, s, e.cfg.ReadFile); err != nil {
 			return fmt.Errorf("create the events exporter: %w", err)
 		}
-		// logExp is still set only when a panic stops apply before the events export loop takes it.
+		// logExp is still set when apply fails or panics before the events export loop takes it.
 		defer func() {
 			if logExp != nil {
 				shutdownLogExporter(ctx, logExp, "shut down events exporter")
@@ -650,6 +649,15 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 	})}
 }
 
+// stopEvents stops the events export after its last export, closes its queue and drops its series.
+func (e *engine) stopEvents() {
+	if prev := e.events.Swap(nil); prev != nil {
+		prev.queue.Close()
+	}
+	stopRun(&e.eventLoop)
+	e.stats.DropEventExport()
+}
+
 // stopLogs stops the server log reader, then the logs export loop after one last export.
 func (e *engine) stopLogs() {
 	if e.logReader != nil {
@@ -670,11 +678,7 @@ func (e *engine) stopLogs() {
 func (e *engine) setEvents(ctx context.Context, s settings.Settings, res *resource.Resource, logExp *export.LogExporter) {
 	ev := s.Events
 	if ev == nil {
-		if prev := e.events.Swap(nil); prev != nil {
-			prev.queue.Close()
-		}
-		stopRun(&e.eventLoop)
-		e.stats.DropEventExport()
+		e.stopEvents()
 		return
 	}
 	next := &eventSink{limits: ev.Limits}
@@ -759,10 +763,9 @@ func (e *engine) setRefused(v bool) (was bool) {
 func (e *engine) teardown() {
 	stopTimer(&e.factsTimer)
 	stopTimer(&e.earlyTimer)
-	e.stopLoop()
+	stopRun(&e.loop)
 	e.active.Store(false)
-	e.events.Store(nil)
-	stopRun(&e.eventLoop)
+	e.stopEvents()
 	e.stopLogs()
 	e.round.Store(&Round{Rounds: e.rounds, Failures: e.roundFailures})
 	e.factsFailures = 0
@@ -790,13 +793,10 @@ func PostgresConfig(s settings.Settings) pg.Config {
 
 // startLoop replaces the export loop with one that exports through exp; the old loop shuts its exporter down.
 func (e *engine) startLoop(ctx context.Context, res *resource.Resource, exp *export.Exporter, s settings.Exporter) {
-	e.stopLoop()
+	stopRun(&e.loop)
 	l := export.NewLoop(e.reader, res, e.newRand(), e.stats, exp, s.Interval, s.MaxPointsPerRequest)
 	e.loop = goRun(ctx, "run the export loop", l.Run)
 }
-
-// stopLoop stops the export loop and waits until it has shut its exporters down.
-func (e *engine) stopLoop() { stopRun(&e.loop) }
 
 // goRun runs run in a goroutine until the loopRun it returns is stopped, and logs its error or panic as what.
 func goRun(ctx context.Context, what string, run func(context.Context) error) *loopRun {
@@ -1087,8 +1087,8 @@ func (e *engine) recordRound(o RoundOutcome, err error, d time.Duration, f plann
 }
 
 // refuse handles a facts round that found a superuser session role: the checks (the superuser one) are
-// exported, then, when the refusal starts, the runner stops running jobs, the
-// plan is empty, the pool is new (the old one closes at once) and an early facts request from a run that
+// exported, then, when the refusal starts, the runner stops running jobs, the plan is empty, the pool is new
+// (the old one refuses new connections at once) and an early facts request from a run that
 // found the role is dropped, since this round answers it. No facts are kept. The next round comes after a
 // planning cycle, with no backoff.
 func (e *engine) refuse(ctx context.Context, cur *configuration, checks map[string]bool) {

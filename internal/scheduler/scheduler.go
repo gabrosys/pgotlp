@@ -119,7 +119,7 @@ func (s *Scheduler) Update(p planner.Plan) {
 
 // Run starts one worker per database in the plan and blocks until ctx is done.
 // It returns after every running job has returned. Call it once: a second call starts a second worker per database.
-func (s *Scheduler) Run(ctx context.Context) error {
+func (s *Scheduler) Run(ctx context.Context) {
 	s.mu.Lock()
 	s.started = true
 	s.ctx = ctx
@@ -134,7 +134,6 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	s.stopped = true
 	s.mu.Unlock()
 	s.wg.Wait()
-	return nil
 }
 
 // poke interrupts the worker's wait so that it re-reads the plan. Call with Scheduler.mu held.

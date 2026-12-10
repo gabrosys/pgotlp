@@ -170,9 +170,7 @@ func RunWithBrokenBookkeeping(ctx context.Context, job planner.Job, n int) (erro
 	}, func(planner.Job, int) {})
 	job.Interval = 10 * time.Millisecond
 	e.sched.Update(planner.Plan{Jobs: []planner.Job{job}})
-	if err := e.sched.Run(rctx); err != nil {
-		return 0, false, errors.Join(err, e.mp.Shutdown(ctx))
-	}
+	e.sched.Run(rctx)
 
 	points, _ := e.store.Points()
 	for _, p := range points {
