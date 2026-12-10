@@ -1,11 +1,11 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/gabrosys/pgotlp.svg)](https://pkg.go.dev/github.com/gabrosys/pgotlp)
 [![CI](https://github.com/gabrosys/pgotlp/actions/workflows/ci.yml/badge.svg)](https://github.com/gabrosys/pgotlp/actions/workflows/ci.yml)
 
-# pgotlp - PostgreSQL metrics and events over OTLP
+# pgotlp - PostgreSQL metrics, events and logs over OTLP
 
 pgotlp is a Go library that runs your SQL queries against PostgreSQL and pushes the results to an OpenTelemetry Collector over OTLP.
 
-You describe metrics in the postgres_exporter queries format: each query maps its columns to labels and values. You describe events as queries over a time window: every new row becomes an OTLP log record. pgotlp runs both on a schedule, keeps memory bounded whatever the queries return, and reloads its configuration while it runs.
+You describe metrics in the postgres_exporter queries format: each query maps its columns to labels and values. You describe events as queries over a time window: every new row becomes an OTLP log record. pgotlp runs both on a schedule, keeps memory bounded whatever the queries return, and reloads its configuration while it runs. It can also read the server's own JSON log files and send the entries you select as OTLP log records.
 
 pgotlp is pre-release. The API can change before v1.
 
@@ -13,12 +13,13 @@ pgotlp is pre-release. The API can change before v1.
 
 - [Metrics](#metrics) from SQL: gauges, counters, histograms, mapped values and durations
 - [Events](#events) from rows in a time window, with rows read twice in the overlap sent once
+- [Server log](#server-log) entries from `jsonlog` files, selected by severity, SQLSTATE, backend type, database, user, application name or message
 - Push over OTLP/HTTP or OTLP/gRPC, with TLS
 - Hot reload of settings and query files; an invalid change keeps the last valid configuration
 - [Settings from any store](#settings-from-your-own-store), not only files
 - [Metrics of your own](#metrics-of-your-own) exported with the query results
 - Read-only transactions with statement and lock timeouts; nothing runs under a superuser role
-- Caps on rows, series, databases and event bytes; panics are recovered, so a bad query never takes down your process
+- Caps on rows, series, databases, event bytes and log bytes; panics are recovered, so a bad query never takes down your process
 - Self-metrics (`pgotlp_*`) for every run, drop, reload and export
 
 ## Quick Start
@@ -120,6 +121,21 @@ session_started:
 
 Each run starts `tolerance` before the previous run's upper bound, so rows that commit late are not missed. A row read twice in that overlap is sent once, up to `events.limits.maxOverlapHashes` remembered rows; past it the row can repeat, and `pgotlp_event_overlap_unkept_total` counts it.
 
+### Server log
+
+With `logging_collector = on` and `jsonlog` in `log_destination`, PostgreSQL writes one JSON object per line. A `logs` block points pgotlp at the directory and picks the entries to send:
+
+```yaml
+logs:
+  endpoint: http://localhost:4318/v1/logs
+  directory: /var/log/postgresql   # log_directory, as mounted for this process
+  include:
+    - minSeverity: WARNING
+    - sqlstates: ["28"]   # authentication failures
+```
+
+pgotlp reads the files without a database connection, so it also gets the entries written while the server refuses connections. The string literal after `PASSWORD` and the value of `password=` in a connection string are replaced with `xxxxx`. A password in any other text is sent as written; `logs.dropFields` leaves out whole fields.
+
 ### Settings from your own store
 
 `engine.FileConfig` reads files from disk. To keep the settings somewhere else, implement `engine.Config`. This one serves them from memory and reloads the engine on every `Set`:
@@ -211,8 +227,10 @@ The API reference is on [pkg.go.dev](https://pkg.go.dev/github.com/gabrosys/pgot
 - [configuration.md](docs/design/configuration.md): every settings key, validation and hot reload
 - [engine.md](docs/design/engine.md): query fields, scheduling, execution and export
 - [events.md](docs/design/events.md): event queries, windows and duplicates
+- [logs.md](docs/design/logs.md): reading the server log, selection rules, secrets and bounds
 - [architecture.md](docs/design/architecture.md): packages, data flow and PostgreSQL sessions
 - [performance.md](docs/design/performance.md): the caps and how they scale
+- [testing.md](docs/design/testing.md): unit and integration tests, CI and releases
 - [self-metrics.md](docs/self-metrics.md): the `pgotlp_*` metrics
 
 ## License
