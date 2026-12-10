@@ -3,6 +3,7 @@ package export
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"time"
@@ -79,8 +80,13 @@ func NewLogLoop(
 }
 
 // Run exports after a random offset below one interval and then once per interval, until ctx ends.
-// It then makes one last export within the per-attempt timeout and shuts the exporter down.
+// It then makes one last export within the per-attempt timeout and shuts the exporter down. An interval
+// that is not positive returns an error at once.
 func (l *EventLoop) Run(ctx context.Context) error {
+	defer l.finish(ctx)
+	if l.interval <= 0 {
+		return fmt.Errorf("%s export interval %s: must be positive", l.stats.name, l.interval)
+	}
 	logger := logctx.From(ctx)
 	l.stats.retainEndpoint(l.exp.ComponentType(), l.exp.address, l.exp.port)
 
@@ -98,16 +104,20 @@ func (l *EventLoop) Run(ctx context.Context) error {
 			next = next.Add((now.Sub(next)/l.interval + 1) * l.interval)
 		}
 	}
+	return nil
+}
 
+// finish makes one last export within the per-attempt timeout and shuts the exporter down.
+func (l *EventLoop) finish(ctx context.Context) {
+	logger := logctx.From(ctx)
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.exp.s.Timeout)
 	defer cancel()
 	safe.Call(logger, "last "+l.stats.name+" export", func() { l.drain(fctx) })
 	sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer scancel()
 	if err := l.exp.Shutdown(sctx); err != nil {
-		logctx.From(ctx).Error("shut down "+l.stats.name+"s exporter", "error", err, "otel.component.type", l.exp.ComponentType())
+		logger.Error("shut down "+l.stats.name+"s exporter", "error", err, "otel.component.type", l.exp.ComponentType())
 	}
-	return nil
 }
 
 // drain sends the queued records in requests until the queue is empty or a request fails transiently.
@@ -133,6 +143,9 @@ func (l *EventLoop) drain(ctx context.Context) {
 func (l *EventLoop) send(ctx context.Context, batch []sdklog.Record, keys []selfmetrics.QueryDatabase) (done int, stop bool) {
 	logger := logctx.From(ctx)
 	err := l.exp.export(ctx, batch)
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return 0, true // a stop cut the request short; the last export sends the records
+	}
 	rec := selfmetrics.ExportRecord{
 		Outcome: selfmetrics.OutcomeOK, At: clock.Now(), Points: len(batch),
 		ComponentType: l.exp.ComponentType(), ServerAddress: l.exp.address, ServerPort: l.exp.port,

@@ -642,6 +642,33 @@ var _ = Describe("Loop", func() {
 		Expect(h.exports("ok")).To(Equal(1.0))
 	})
 
+	It("returns an error for an interval that is not positive, and shuts down its exporter", func(ctx SpecContext) {
+		srv := newHTTPServer(nil)
+		e := httpExporter(srv)
+		h := newLoopHarness(1)
+		h.use(e, 0, 1000)
+		Expect(h.loop.Run(ctx)).To(MatchError(ContainSubstring("interval")))
+		Expect(e.Export(ctx, batch(1, 1))).NotTo(Succeed())
+	})
+
+	It("logs no failure for an export a stop cuts short", func() {
+		srv := newHTTPServer(nil)
+		block := make(chan struct{})
+		DeferCleanup(func() { close(block) })
+		srv.Respond(otlptest.Response{Block: block}, otlptest.Response{})
+		h := newLoopHarness(1)
+		h.use(httpExporter(srv), 10*time.Second, 1000)
+		h.start()
+		// The blocked export keeps the loop off the clock, so the clock steps without waiting for it.
+		Eventually(func() int {
+			h.clk.Step(time.Second)
+			return len(srv.Requests())
+		}).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).ShouldNot(BeZero())
+
+		h.stop()
+		Expect(h.logged()).NotTo(ContainElement(ContainSubstring(`msg="export metrics"`)))
+	})
+
 	It("shuts down its exporter when Run returns", func(ctx SpecContext) {
 		srv := newHTTPServer(nil)
 		e := httpExporter(srv)

@@ -3,6 +3,7 @@ package export
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -43,9 +44,12 @@ func NewLoop(reader *sdkmetric.ManualReader, res *resource.Resource, rnd *rand.R
 }
 
 // Run exports after a random offset below one interval and then once per interval, until ctx ends.
-// It then shuts the exporter down.
+// It then shuts the exporter down. An interval that is not positive returns an error at once.
 func (l *Loop) Run(ctx context.Context) error {
 	defer l.shutdown(ctx)
+	if l.interval <= 0 {
+		return fmt.Errorf("metrics export interval %s: must be positive", l.interval)
+	}
 	l.stats.RetainEndpoint(l.exp.ComponentType(), l.exp.address, l.exp.port)
 
 	next := clock.Now().Add(time.Duration(l.rnd.Int64N(int64(l.interval))))
@@ -131,6 +135,9 @@ func (l *Loop) send(ctx context.Context, b *metricdata.ResourceMetrics) {
 	logger := logctx.From(ctx)
 	start := clock.Now()
 	status, err := l.exp.export(ctx, b)
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return // a stop cut the request short
+	}
 	rec := l.record(selfmetrics.OutcomeOK)
 	rec.Duration = clock.Since(start)
 	rec.Points = points(b)
