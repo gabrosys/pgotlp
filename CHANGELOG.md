@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/gabrosys/pgotlp/compare/v0.2.0...v0.2.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **engine:** correct redaction, export and reload ([#4](https://github.com/gabrosys/pgotlp/issues/4)) ([ee351ec](https://github.com/gabrosys/pgotlp/commit/ee351ec8b552076152832e95b90c01c89eb4e40f))
+
 ## [0.2.0](https://github.com/gabrosys/pgotlp/compare/v0.1.0...v0.2.0) (2026-12-06)
 
 
