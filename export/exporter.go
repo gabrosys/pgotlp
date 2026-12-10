@@ -58,9 +58,12 @@ func newLink(s settings.Exporter, httpComponent, grpcComponent string, read sour
 	if s.Protocol == settings.ProtocolHTTP {
 		component = httpComponent
 	}
+	if err := settings.CheckEndpoint(s.Endpoint); err != nil {
+		return link{}, material{}, fmt.Errorf("exporter endpoint %q: %w", settings.RedactEndpoint(s.Endpoint), err)
+	}
 	u, err := url.Parse(s.Endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return link{}, material{}, fmt.Errorf("exporter endpoint %q: not an http or https URL with a host", settings.RedactEndpoint(s.Endpoint))
+	if err != nil {
+		return link{}, material{}, errors.New("exporter endpoint: does not parse") // url.Parse's error quotes the URL
 	}
 	l := link{s: s, component: component, address: u.Hostname(), secure: u.Scheme == "https"}
 	l.port = 80

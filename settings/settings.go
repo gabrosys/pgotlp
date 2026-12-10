@@ -568,7 +568,7 @@ var (
 func CheckEndpoint(endpoint string) error {
 	u, err := url.Parse(endpoint)
 	switch {
-	case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "":
+	case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "":
 		return errEndpointURL
 	case u.User != nil || u.RawQuery != "" || u.Fragment != "":
 		return errEndpointParts

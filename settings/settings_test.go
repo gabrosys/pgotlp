@@ -242,6 +242,7 @@ var _ = Describe("Validate", func() {
 		Entry("empty endpoint", func(s *settings.Settings) { s.Exporter.Endpoint = "" }, "exporter.endpoint"),
 		Entry("non-http endpoint", func(s *settings.Settings) { s.Exporter.Endpoint = "ftp://x" }, "exporter.endpoint"),
 		Entry("endpoint without host", func(s *settings.Settings) { s.Exporter.Endpoint = "http://" }, "exporter.endpoint"),
+		Entry("endpoint with a port and no host", func(s *settings.Settings) { s.Exporter.Endpoint = "https://:4317" }, "exporter.endpoint"),
 		Entry("endpoint without scheme", func(s *settings.Settings) { s.Exporter.Endpoint = "collector:4318" }, "exporter.endpoint"),
 		Entry("endpoint with a user and password", func(s *settings.Settings) {
 			s.Exporter.Endpoint = "http://user:pw@x/v1/metrics"
