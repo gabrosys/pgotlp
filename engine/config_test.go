@@ -189,6 +189,30 @@ func (c *memConfig) readNames() []string {
 	return slices.Sorted(maps.Keys(c.reads))
 }
 
+// panicOnce is a slog.Handler that panics at its first record with message msg.
+type panicOnce struct {
+	slog.Handler
+	msg  string
+	done *atomic.Bool
+}
+
+func (p panicOnce) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == p.msg && p.done.CompareAndSwap(false, true) {
+		panic("log handler broke")
+	}
+	return p.Handler.Handle(ctx, r)
+}
+
+func (p panicOnce) WithAttrs(attrs []slog.Attr) slog.Handler {
+	p.Handler = p.Handler.WithAttrs(attrs)
+	return p
+}
+
+func (p panicOnce) WithGroup(name string) slog.Handler {
+	p.Handler = p.Handler.WithGroup(name)
+	return p
+}
+
 // panickyError is an error whose text can't be read.
 type panickyError struct{}
 
@@ -378,7 +402,8 @@ type runOptions struct {
 	windows func(*events.Windows)               // when set, gets the engine's event window states before it runs
 	// when set, gets the engine's current events sink and a function that queues records through it
 	queue    func(current func() (sink any, enqueue func([]events.Record) bool))
-	resource func() *resource.Resource // replaces the memResource function when set
+	resource func() *resource.Resource       // replaces the memResource function when set
+	logger   func(*slog.Logger) *slog.Logger // wraps the engine's logger when set
 }
 
 // runWith is run with o.
@@ -390,6 +415,9 @@ func runWith(cfg func(url string) *memConfig, facts factsFunc, o runOptions) *ha
 	h.cfg = cfg(h.srv.URL)
 	var logger *slog.Logger
 	h.rec, logger = logtest.NewAt(slog.LevelInfo)
+	if o.logger != nil {
+		logger = o.logger(logger)
+	}
 	gather := func(ctx context.Context, _ settings.Settings) (planner.Facts, error) {
 		h.mu.Lock()
 		round := len(h.rounds)
@@ -920,6 +948,30 @@ var _ = Describe("An engine on an in-memory Config", func() {
 		h.clk.Step(100 * time.Millisecond)
 		Eventually(h.cfg.watching).Should(BeTrue())
 		Expect(h.cfg.watchCalls()).To(Equal(2))
+	})
+
+	It("stops the export loop on ErrNoConfiguration after the first reload panicked once running", func() {
+		files := httpFiles()
+		files["/mem/queries.yaml"] = alphaBeta + "empty:\n  query: ''\n"
+		var panicked atomic.Bool
+		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), files) }, unreachable, runOptions{
+			// The commit logs the disabled query after apply started the export loop.
+			logger: func(l *slog.Logger) *slog.Logger {
+				return slog.New(panicOnce{Handler: l.Handler(), msg: "query disabled", done: &panicked})
+			},
+		})
+		Eventually(func() int { return h.logged("recovered from a panic") }).Should(Equal(1))
+		// The retry a debounce after the panic finds no configuration.
+		h.cfg.set(func() { h.cfg.noConfig = "switched off" })
+		h.advance(func() bool { return h.logged("switched off") == 1 })
+
+		// Each step leaves the export loop time to export, so a tick does not miss its deadline.
+		idle := len(h.requests())
+		for range 30 {
+			h.clk.Step(100 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
+		}
+		Expect(len(h.requests())).To(BeNumerically("<=", idle+1), "the export loop stops; one export may have been in flight")
 	})
 
 	It("keeps handling events after a reload panics", func() {

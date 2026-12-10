@@ -78,7 +78,8 @@ func newReplanner(
 // reload reads the settings, digests them with the sources and the exporter files, and reads the resource.
 // When the digest or the resource changed it loads the sources, defines the queries, applies, commits and
 // replans; a change of the exporter files or the resource alone rebuilds the exporters with no new generation.
-// On error nothing in force changes; a not-ready input (ErrNotReady) also leaves the digest and the load counts alone.
+// On error nothing in force changes, except that ErrNoConfiguration stops everything; a not-ready input
+// (ErrNotReady) also leaves the digest and the load counts alone.
 func (e *engine) reload(ctx context.Context) error {
 	r, read := e.plan, e.cfg.ReadFile
 
@@ -89,7 +90,8 @@ func (e *engine) reload(ctx context.Context) error {
 	if errors.Is(err, ErrNoConfiguration) {
 		r.digest = hex.EncodeToString(h.Sum(nil))
 		e.files.Store(nil)
-		if r.current != nil {
+		// A reload that panicked after apply leaves the engine active with no configuration in force.
+		if r.current != nil || e.active.Load() {
 			e.teardown()
 			r.idle(ctx)
 		}
