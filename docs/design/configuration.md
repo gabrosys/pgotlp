@@ -22,7 +22,7 @@ The engine reads its settings through `engine.Config` ([architecture.md](archite
 | `groups[].interval` | `defaultInterval` | At least 1s |
 | `groups[].queries` | none | At least one `path.Match` pattern over query keys |
 | `limits.queryTimeout` | 10s | From 100ms to 1073741823ms, so that twice it fits `idle_in_transaction_session_timeout` |
-| `limits.lockTimeout` | 1s | Above 0, at most 2147483647ms |
+| `limits.lockTimeout` | 1s | From 1ms to 2147483647ms |
 | `limits.maxRowsPerQuery` | 10000 | At least 1 |
 | `limits.maxSeriesPerQuery` | 10000 | At least 1 |
 | `limits.maxSeriesTotal` | 50000 | At least 1 |

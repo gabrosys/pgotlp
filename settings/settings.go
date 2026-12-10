@@ -16,6 +16,8 @@ import (
 const (
 	minInterval     = time.Second
 	minQueryTimeout = 100 * time.Millisecond
+	// minLockTimeout keeps lock_timeout off 0, which PostgreSQL reads as no timeout.
+	minLockTimeout = time.Millisecond
 	// maxTimeoutMillis is the maximum of statement_timeout, lock_timeout and
 	// idle_in_transaction_session_timeout in PostgreSQL 18 (postgres --describe-config).
 	maxTimeoutMillis = 2147483647
@@ -297,8 +299,8 @@ func (s Settings) validateLimits() []error {
 	if l.QueryTimeout > maxQueryTimeout {
 		errs = append(errs, fmt.Errorf("limits.queryTimeout: must be at most %dms, got %s", maxQueryTimeout.Milliseconds(), l.QueryTimeout))
 	}
-	if l.LockTimeout <= 0 {
-		errs = append(errs, fmt.Errorf("limits.lockTimeout: must be positive, got %s", l.LockTimeout))
+	if l.LockTimeout < minLockTimeout {
+		errs = append(errs, fmt.Errorf("limits.lockTimeout: must be at least %s, got %s", minLockTimeout, l.LockTimeout))
 	}
 	if l.LockTimeout > maxLockTimeout {
 		errs = append(errs, fmt.Errorf("limits.lockTimeout: must be at most %dms, got %s", maxLockTimeout.Milliseconds(), l.LockTimeout))
