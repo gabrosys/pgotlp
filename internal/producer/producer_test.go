@@ -361,6 +361,7 @@ var _ = Describe("Producer", func() {
 				defer cancel()
 				sms, err := prod.Produce(ctx)
 				Expect(err).NotTo(HaveOccurred())
+				Expect(ctx.Err()).NotTo(HaveOccurred(), "the export keeps time after the collection")
 				var out []string
 				for _, sm := range sms {
 					for _, m := range sm.Metrics {
@@ -371,8 +372,8 @@ var _ = Describe("Producer", func() {
 			}
 
 			start := time.Now()
-			Expect(names(50 * time.Millisecond)).To(Equal([]string{"g"}))
-			Expect(names(50 * time.Millisecond)).To(Equal([]string{"g"}))
+			Expect(names(200 * time.Millisecond)).To(Equal([]string{"g"}))
+			Expect(names(200 * time.Millisecond)).To(Equal([]string{"g"}))
 			Expect(time.Since(start)).To(BeNumerically("<", time.Second))
 			Expect(calls.Load()).To(Equal(int32(1)))
 
@@ -380,7 +381,7 @@ var _ = Describe("Producer", func() {
 			Eventually(func() []string { return names(time.Second) }).Should(ConsistOf("pg_wal", "g"))
 			Expect(calls.Load()).To(BeNumerically(">=", 2))
 			Expect(rec.Lines()).To(Equal([]string{
-				`level=WARN msg="extra samples skipped" reason="Extra still running at the export deadline"`,
+				`level=WARN msg="extra samples skipped" reason="Extra did not return in time"`,
 				`level=INFO msg="extra samples in time again"`,
 			}))
 		})

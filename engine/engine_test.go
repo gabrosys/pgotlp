@@ -213,6 +213,7 @@ var _ = Describe("Options.Extra", func() {
 		DeferCleanup(func() { close(release) })
 		h.advance(func() bool { return len(h.requests()) >= 2 })
 		Expect(h.logged("extra samples skipped")).To(Equal(1))
+		Expect(h.logged("export metrics")).To(Equal(0), "every tick exports the other samples")
 
 		start := time.Now()
 		h.stopEngine()

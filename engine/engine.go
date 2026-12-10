@@ -80,8 +80,8 @@ type Options struct {
 	// Rand seeds the jitter of the scheduler and the export loops; nil means a random seed.
 	Rand *rand.Rand
 	// Extra returns samples exported with each collection once a valid configuration is in force; nil
-	// means none. A collection waits for it until the export deadline. A call that panics or is still running
-	// then drops its samples, and no other call starts until it returns.
+	// means none. A collection waits for it for half the time left before the export deadline. A call that
+	// panics or is still running then drops its samples, and no other call starts until it returns.
 	Extra func(Round) []queries.Sample
 	// Queries load before the queries files, under the source name sources.BuiltinSource; a file can
 	// replace one by its key.

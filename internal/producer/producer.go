@@ -39,8 +39,9 @@ type Snapshot struct {
 // that conflicts with the metric's first, conversion for a histogram without data or an unknown kind.
 // extra, when not nil, is called once per Produce on a goroutine of its own; its samples join the snapshot's
 // points of the same name. An extra counter or histogram keeps its Start as its start time.
-// Produce waits for extra until ctx ends; a call still running then, or one that panics (safe.Call), drops only
-// its samples, and no other call starts until it returns. Produce itself never fails.
+// Produce waits for extra until half the time left before ctx's deadline, or until ctx ends; a call still running
+// then, or one that panics (safe.Call), drops only its samples, and no other call starts until it returns.
+// Produce itself never fails.
 // An extra sample wins over a snapshot series of its name and labels, or of its name and another kind;
 // the snapshot's series counts as a duplicate. Of repeated extra samples the first is kept. Extra samples
 // beyond the room the store's cap leaves are dropped as DropSeriesTotal under ExtraKey.
@@ -51,9 +52,15 @@ func New(
 	return &Snapshot{store: store, onDrops: onDrops, extra: extra}
 }
 
-// extraSamples returns the samples of extra, or none when it panics or is still running at ctx's end.
+// extraSamples returns the samples of extra, or none when it panics or has not returned halfway to ctx's
+// deadline: the export keeps the other half.
 func (p *Snapshot) extraSamples(ctx context.Context) []queries.Sample {
 	logger := logctx.From(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
 	if !p.running.CompareAndSwap(false, true) {
 		p.skipped(logger)
 		return nil
@@ -80,7 +87,7 @@ func (p *Snapshot) extraSamples(ctx context.Context) []queries.Sample {
 // skipped logs the first collection that exports no extra samples because a call is still running.
 func (p *Snapshot) skipped(logger *slog.Logger) {
 	if p.late.CompareAndSwap(false, true) {
-		logger.Warn("extra samples skipped", "reason", "Extra still running at the export deadline")
+		logger.Warn("extra samples skipped", "reason", "Extra did not return in time")
 	}
 }
 

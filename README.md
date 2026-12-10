@@ -194,7 +194,7 @@ The engine calls `Options.Resource` at every reload too, so resource attributes 
 
 ### Metrics of your own
 
-`Options.Extra` adds samples to every export; an export that reaches its deadline before `Extra` returns goes out without them. `Extra` receives the newest facts about the server:
+`Options.Extra` adds samples to every export. An export goes out without them when `Extra` has not returned halfway to the export's deadline. `Extra` receives the newest facts about the server:
 
 ```go
 err := engine.Run(ctx, engine.Options{
