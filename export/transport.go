@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -196,14 +195,15 @@ func attemptsFrom(ctx context.Context) *attempts {
 	return a
 }
 
-// boundAttempt gives each call its own timeout and adds context.DeadlineExceeded to the
-// error of a call whose context expired, which grpc-go reports only as a DeadlineExceeded status.
+// boundAttempt gives each call its own timeout and adds context.DeadlineExceeded to the error of a call that ended
+// past its deadline. grpc-go reports that only as a DeadlineExceeded status, at times before the context's timer fires.
 func boundAttempt(timeout time.Duration) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
+		deadline, _ := ctx.Deadline()
 		err := invoker(ctx, method, req, reply, cc, opts...)
-		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if err != nil && !time.Now().Before(deadline) {
 			return fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
 		}
 		return err
