@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -19,7 +21,6 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 
 	"github.com/gabrosys/pgotlp/export"
@@ -37,6 +38,50 @@ func exporterSettings(protocol, endpoint string) settings.Exporter {
 		Timeout:             2 * time.Second,
 		MaxPointsPerRequest: 1000,
 	}
+}
+
+// refusing is a listener that closes the first n connections it accepts and hands the others on, and records when
+// it did each.
+type refusing struct {
+	net.Listener
+	n        int
+	mu       sync.Mutex // guards the fields below
+	refused  []time.Time
+	accepted []time.Time
+	err      error
+}
+
+// listenRefusing listens on a free port of 127.0.0.1 and refuses the first n connections.
+func listenRefusing(ctx context.Context, n int) *refusing {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	Expect(err).NotTo(HaveOccurred())
+	return &refusing{Listener: lis, n: n}
+}
+
+func (l *refusing) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		l.mu.Lock()
+		if len(l.refused) == l.n {
+			l.accepted = append(l.accepted, time.Now())
+			l.mu.Unlock()
+			return conn, nil
+		}
+		l.err = errors.Join(l.err, conn.Close())
+		l.refused = append(l.refused, time.Now())
+		l.mu.Unlock()
+	}
+}
+
+// times returns when l closed each refused connection and handed on each other one, and the errors of the closes.
+func (l *refusing) times() (refused, accepted []time.Time, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.refused), slices.Clone(l.accepted), l.err
 }
 
 // batch returns one gauge with n points, each with an attribute of size bytes.
@@ -273,30 +318,30 @@ var _ = Describe("Exporter", func() {
 			s.Timeout = 500 * time.Millisecond
 			e := newExporter(s)
 
-			start := time.Now()
 			err := e.Export(ctx, batch(1, 1))
-			elapsed := time.Since(start)
 
-			Expect(err).To(HaveOccurred())
 			expectClass(err, "503", 0)
+			// The SDK's retry budget, 0.9 × interval minus the per-attempt timeout, ended the retries, not the deadline.
+			Expect(err).To(MatchError(ContainSubstring("max retry time")))
 			reqs := srv.Requests()
 			Expect(len(reqs)).To(BeNumerically(">=", 2))
 			Expect(reqs[1].Received.Sub(reqs[0].Received)).To(BeNumerically(">=", time.Second))
-			Expect(elapsed).To(BeNumerically("<", 2700*time.Millisecond))
 		}, SpecTimeout(10*time.Second))
 
 		It("times out each attempt after exporter.timeout and retries", func(ctx SpecContext) {
 			srv := newHTTPServer(nil)
-			srv.Respond(otlptest.Response{Delay: 5 * time.Second}, otlptest.Response{})
+			srv.Respond(otlptest.Response{}, otlptest.Response{Delay: 5 * time.Second}, otlptest.Response{})
 			s := exporterSettings(settings.ProtocolHTTP, srv.URL+"/v1/metrics")
 			s.Timeout = 200 * time.Millisecond
 			e := newExporter(s)
+			// The first export opens the connection, so no dial counts against the 200 ms of the next one.
+			Expect(e.Export(ctx, batch(1, 1))).To(Succeed())
 
 			start := time.Now()
 			Expect(e.Export(ctx, batch(1, 1))).To(Succeed())
 
 			Expect(time.Since(start)).To(BeNumerically("<", 3*time.Second))
-			Expect(srv.Requests()).To(HaveLen(2))
+			Expect(srv.Requests()).To(HaveLen(3))
 		}, SpecTimeout(10*time.Second))
 
 		It("doesn't retry 400 and classifies it as error.type 400", func(ctx SpecContext) {
@@ -404,15 +449,17 @@ var _ = Describe("Exporter", func() {
 		}, SpecTimeout(10*time.Second))
 
 		It("times out each attempt after exporter.timeout and retries", func(ctx SpecContext) {
-			srv.Respond(otlptest.Response{Delay: 5 * time.Second}, otlptest.Response{})
+			srv.Respond(otlptest.Response{}, otlptest.Response{Delay: 5 * time.Second}, otlptest.Response{})
 			s.Timeout = 200 * time.Millisecond
 			e := newExporter(s)
+			// The first export opens the connection, so no dial counts against the 200 ms of the next one.
+			Expect(e.Export(ctx, batch(1, 1))).To(Succeed())
 
 			start := time.Now()
 			Expect(e.Export(ctx, batch(1, 1))).To(Succeed())
 
 			Expect(time.Since(start)).To(BeNumerically("<", 3*time.Second))
-			Expect(srv.Requests()).To(HaveLen(2))
+			Expect(srv.Requests()).To(HaveLen(3))
 		}, SpecTimeout(10*time.Second))
 
 		It("retries Unavailable, stops within 0.9 × interval and classifies it as Unavailable", func(ctx SpecContext) {
@@ -422,12 +469,12 @@ var _ = Describe("Exporter", func() {
 			s.Timeout = 500 * time.Millisecond
 			e := newExporter(s)
 
-			start := time.Now()
 			err := e.Export(ctx, batch(1, 1))
 
 			expectClass(err, "Unavailable", 0)
+			// The SDK's retry budget, 0.9 × interval minus the per-attempt timeout, ended the retries, not the deadline.
+			Expect(err).To(MatchError(ContainSubstring("max retry time")))
 			Expect(len(srv.Requests())).To(BeNumerically(">=", 2))
-			Expect(time.Since(start)).To(BeNumerically("<", 2700*time.Millisecond))
 		}, SpecTimeout(10*time.Second))
 
 		It("retries Unavailable", func(ctx SpecContext) {
@@ -547,103 +594,55 @@ var _ = Describe("Exporter", func() {
 
 	DescribeTable("resumes within two export intervals after five failed connection attempts",
 		func(ctx SpecContext, protocol string) {
-			var lc net.ListenConfig
-			lis, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-			Expect(err).NotTo(HaveOccurred())
-			addr := lis.Addr().String()
-			endpoint := "http://" + addr
+			lis := listenRefusing(ctx, 5)
+			endpoint := "http://" + lis.Addr().String()
 			if protocol == settings.ProtocolHTTP {
 				endpoint += "/v1/metrics"
 			}
 			s := exporterSettings(protocol, endpoint)
 			s.Interval, s.Timeout = 2*time.Second, 800*time.Millisecond
 			e := newExporter(s)
-
-			refused := make(chan struct{})
-			go func() {
-				defer close(refused)
-				for range 5 {
-					conn, err := lis.Accept()
-					if err != nil {
-						return
-					}
-					if err := conn.Close(); err != nil {
-						return
-					}
-				}
-			}()
-			DeferCleanup(func() {
-				if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-					Fail("close listener: " + err.Error())
-				}
-			})
-			Eventually(func() bool {
-				if err := e.Export(ctx, batch(1, 1)); err == nil {
-					return false
-				}
-				select {
-				case <-refused:
-					return true
-				default:
-					return false
-				}
-			}).WithTimeout(30 * time.Second).WithPolling(10 * time.Millisecond).Should(BeTrue())
-			Expect(lis.Close()).To(Succeed())
-
 			var srv *otlptest.Server
 			if protocol == settings.ProtocolGRPC {
-				srv, err = otlptest.NewGRPCAt(addr, nil)
+				srv = otlptest.NewGRPCOn(lis, nil)
 			} else {
-				srv, err = otlptest.NewHTTPAt(addr, nil)
+				srv = otlptest.NewHTTPOn(lis, nil)
 			}
-			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(srv.Close)
 			DeferCleanup(func() { Expect(srv.Err()).NotTo(HaveOccurred()) })
 
 			Eventually(func() error { return e.Export(ctx, batch(1, 1)) }).
-				WithTimeout(2 * s.Interval).WithPolling(50 * time.Millisecond).Should(Succeed())
-			Expect(srv.Requests()).NotTo(BeEmpty())
+				WithTimeout(30 * time.Second).WithPolling(10 * time.Millisecond).Should(Succeed())
+			refused, _, err := lis.times()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(refused).To(HaveLen(5))
+			Expect(srv.Requests()[0].Received.Sub(refused[4])).To(BeNumerically("<", 2*s.Interval))
 		},
 		Entry("http/protobuf", settings.ProtocolHTTP),
 		Entry("grpc", settings.ProtocolGRPC),
 	)
 
 	It("reconnects half an interval after the first failed connection attempt", func(ctx SpecContext) {
-		var lc net.ListenConfig
-		lis, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-		Expect(err).NotTo(HaveOccurred())
-		addr := lis.Addr().String()
-		s := exporterSettings(settings.ProtocolGRPC, "http://"+addr)
+		lis := listenRefusing(ctx, 1)
+		s := exporterSettings(settings.ProtocolGRPC, "http://"+lis.Addr().String())
 		s.Interval, s.Timeout = time.Second, 500*time.Millisecond
 		e := newExporter(s)
-
-		refused := make(chan error, 1)
-		go func() {
-			conn, err := lis.Accept()
-			if err != nil {
-				refused <- err
-				return
-			}
-			refused <- errors.Join(conn.Close(), lis.Close())
-		}()
-		first := make(chan error, 1) // the first export starts the connection
-		go func() { first <- e.Export(ctx, batch(1, 1)) }()
-		Eventually(refused).WithTimeout(10 * time.Second).Should(Receive(BeNil()))
-		failedAt := time.Now()
-		srv, err := otlptest.NewGRPCAt(addr, nil)
-		Expect(err).NotTo(HaveOccurred())
+		srv := otlptest.NewGRPCOn(lis, nil)
 		DeferCleanup(srv.Close)
 		DeferCleanup(func() { Expect(srv.Err()).NotTo(HaveOccurred()) })
 
-		// Watch the channel: the SDK serializes exports, so a second export would wait out the first one's retry.
-		// grpc reconnects BaseDelay after the failure: half an interval (500 ms) here; 1 s with a full interval or with
-		// grpc's default BaseDelay.
-		window := 800*time.Millisecond - time.Since(failedAt)
-		Expect(window).To(BeNumerically(">", 0), "the server started after the reconnect window")
-		Eventually(func() connectivity.State { return export.GRPCState(e) }).
-			WithTimeout(window).WithPolling(10 * time.Millisecond).Should(Equal(connectivity.Ready))
-		Eventually(first).WithTimeout(time.Second).Should(Receive())
-		Expect(e.Export(ctx, batch(1, 1))).To(Succeed())
+		// The refused connection fails the first export: its 400 ms retry budget is shorter than the first backoff.
+		Expect(e.Export(ctx, batch(1, 1))).NotTo(Succeed())
+		Eventually(func() error { return e.Export(ctx, batch(1, 1)) }).
+			WithTimeout(10 * time.Second).WithPolling(50 * time.Millisecond).Should(Succeed())
+		refused, accepted, err := lis.times()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(refused).To(HaveLen(1))
+		// grpc redials BaseDelay after it sees the failure: half an interval (500 ms) here; 1 s with a full interval
+		// or with grpc's default BaseDelay.
+		redial := accepted[0].Sub(refused[0])
+		Expect(redial).To(BeNumerically(">=", 500*time.Millisecond))
+		Expect(redial).To(BeNumerically("<", time.Second))
 	})
 
 	It("waits for an export in flight when it shuts down", func(ctx SpecContext) {

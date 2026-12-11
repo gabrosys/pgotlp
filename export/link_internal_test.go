@@ -33,6 +33,22 @@ var _ = Describe("The gRPC link", func() {
 	})
 })
 
+var _ = Describe("The gRPC connect parameters", func() {
+	It("redial after half an interval at most, and give a connection attempt the per-attempt timeout", func() {
+		l := &link{s: settings.Exporter{Interval: time.Second, Timeout: 500 * time.Millisecond}}
+		p := l.connectParams()
+		Expect(p.Backoff.BaseDelay).To(Equal(500 * time.Millisecond))
+		Expect(p.Backoff.MaxDelay).To(Equal(500 * time.Millisecond))
+		Expect(p.MinConnectTimeout).To(Equal(500 * time.Millisecond))
+
+		l.s.Interval, l.s.Timeout = time.Minute, 10*time.Second
+		p = l.connectParams()
+		Expect(p.Backoff.BaseDelay).To(Equal(time.Second))
+		Expect(p.Backoff.MaxDelay).To(Equal(30 * time.Second))
+		Expect(p.MinConnectTimeout).To(Equal(10 * time.Second))
+	})
+})
+
 var _ = Describe("A gRPC attempt", func() {
 	It("is a timeout when it ends past its deadline, before the context's timer has fired", func() {
 		err := boundAttempt(time.Minute)(expiredContext{context.Background()}, "m", nil, nil, nil, deadlineStatus)
