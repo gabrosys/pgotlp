@@ -4,12 +4,24 @@ import (
 	"bytes"
 	"encoding/json"
 	"sort"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/gabrosys/pgotlp/queries"
 )
+
+// fastest returns the shortest of three timed calls of f, so one stall of the process does not count.
+func fastest(f func()) time.Duration {
+	best := time.Duration(1<<63 - 1)
+	for range 3 {
+		start := time.Now()
+		f()
+		best = min(best, time.Since(start))
+	}
+	return best
+}
 
 // defineOne parses a document holding the single query key and defines it.
 func defineOne(key, document string, opts queries.Options) queries.Definition {

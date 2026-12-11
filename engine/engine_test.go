@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -132,32 +133,18 @@ var _ = Describe("Options.Extra", func() {
 	It("gets the facts, the error, the duration and the counts of the facts rounds", func() {
 		var mu sync.Mutex // guards seen
 		var seen []engine.Round
-		next := make(chan struct{}) // holds the failed round until Extra has seen the good one
-		var held time.Duration      // fake time the failed round was held; guarded by mu
-		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), httpFiles()) },
+		files := httpFiles()
+		files["/mem/queries.yaml"] = "{}\n" // no job, so no run asks for an early round
+		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), files) },
 			func(ctx context.Context, round int) (planner.Facts, error) {
-				switch round {
-				case 0:
+				if round == 0 {
 					return memPrimary, nil
-				case 1:
-					start := clock.Now()
-					select {
-					case <-next:
-					case <-ctx.Done():
-						return planner.Facts{}, ctx.Err()
-					}
-					mu.Lock()
-					held = clock.Since(start)
-					mu.Unlock()
-					// The failed round takes 250ms of the fake clock.
-					if c, ok := clock.Get().(interface{ Step(time.Duration) }); ok {
-						c.Step(250 * time.Millisecond)
-					}
-					return unreachable(ctx, round)
-				default:
-					<-ctx.Done()
-					return planner.Facts{}, ctx.Err()
 				}
+				// The failed round takes 250ms of the fake clock.
+				if c, ok := clock.Get().(interface{ Step(time.Duration) }); ok {
+					c.Step(250 * time.Millisecond)
+				}
+				return unreachable(ctx, round)
 			}, runOptions{extra: func(r engine.Round) []queries.Sample {
 				mu.Lock()
 				defer mu.Unlock()
@@ -180,16 +167,17 @@ var _ = Describe("Options.Extra", func() {
 		Expect(ok.Facts.Databases).To(Equal(memPrimary.Databases))
 		Expect(ok.Failures).To(BeZero())
 
-		close(next)
+		// One step starts round 1, and no other step lands until it has ended and logged its failure.
+		Expect(h.timersArmed()).To(Equal([]time.Duration{0, 30 * time.Second}))
+		h.clk.Step(30 * time.Second)
+		Eventually(func() int { return h.logged(`msg="gather facts"`) }).Should(Equal(1))
 		h.advance(func() bool { return last().Rounds == 2 })
 		failed := last()
 		Expect(failed.Outcome).To(Equal(engine.RoundFailed))
 		Expect(failed.Err).To(MatchError(fs.ErrNotExist))
 		Expect(failed.Facts.Databases).To(BeEmpty())
 		Expect(failed.Failures).To(BeEquivalentTo(1))
-		mu.Lock()
-		defer mu.Unlock()
-		Expect(failed.Duration).To(Equal(held + 250*time.Millisecond))
+		Expect(failed.Duration).To(Equal(250 * time.Millisecond))
 	})
 
 	It("counts a round that panics after a good gather as failed", func() {
@@ -210,8 +198,18 @@ var _ = Describe("Options.Extra", func() {
 		release := make(chan struct{})
 		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), httpFiles()) }, primary,
 			runOptions{extra: func(engine.Round) []queries.Sample { <-release; return nil }})
-		DeferCleanup(func() { close(release) })
-		h.advance(func() bool { return len(h.requests()) >= 2 })
+		DeferCleanup(func() {
+			close(release)
+			// The released call ends in safe.Call, whose record of the site the next spec must not see change.
+			Eventually(func() string {
+				buf := make([]byte, 1<<20)
+				return string(buf[:runtime.Stack(buf, true)])
+			}).ShouldNot(ContainSubstring("producer.(*Snapshot).extraSamples.func"))
+		})
+		// Tick by tick, so no export fails on a deadline that steps of the clock cut short.
+		for len(h.requests()) < 2 {
+			h.exportTick()
+		}
 		Expect(h.logged("extra samples skipped")).To(Equal(1))
 		Expect(h.logged("export metrics")).To(Equal(0), "every tick exports the other samples")
 
@@ -338,11 +336,14 @@ var _ = Describe("Facts rounds", func() {
 				return planner.Facts{}, fmt.Errorf("acquire a connection: %w", context.DeadlineExceeded)
 			})
 		begin := h.clk.Now()
-		h.advanceBy(time.Second, func() bool { return h.clk.Now().Sub(begin) >= 60*time.Second })
+		h.advanceBy(time.Second, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return h.clk.Now().Sub(begin) >= 60*time.Second && len(ends) >= 3
+		})
 
 		mu.Lock()
 		defer mu.Unlock()
-		Expect(len(ends)).To(BeNumerically(">=", 3))
 		for i := 1; i < len(ends) && i < len(starts); i++ {
 			Expect(starts[i].Sub(ends[i-1])).To(BeNumerically(">=", time.Second))
 		}
@@ -603,9 +604,8 @@ var _ = Describe("A superuser session role", func() {
 	It("runs no query, exports the check and the Extra samples, waits a planning cycle and logs the start and the end", func() {
 		start(true)
 		h.advanceBy(time.Second, func() bool { return len(h.roundTimes()) >= 4 })
-		for _, gap := range gaps(h.roundTimes()) {
-			Expect(gap).To(BeNumerically("~", 30*time.Second, time.Second))
-		}
+		// The waits the engine chose, which steps of the clock during a round do not stretch.
+		Expect(h.timersArmed()[:4]).To(Equal([]time.Duration{0, 30 * time.Second, 30 * time.Second, 30 * time.Second}))
 		h.advance(h.has("pgotlp_check", map[string]string{"check": "superuser"}, 1))
 		reqs := h.requests()
 		for _, req := range reqs {
@@ -787,12 +787,11 @@ var _ = Describe("Event query self-metrics", func() {
 
 		h.cfg.set(func() { h.cfg.files["/mem/events.yaml"] = eventQueries("kept") })
 		h.reload()
-		// An export the reload's clock steps started is received before the count is taken.
-		Eventually(func() bool {
-			n := len(h.requests())
-			time.Sleep(200 * time.Millisecond)
-			return len(h.requests()) == n
-		}).Should(BeTrue())
+		// One loop sends in order, so every request after one without "gone" was collected after the replan.
+		h.advance(func() bool {
+			reqs := metricRequests(h.requests())
+			return len(reqs) > 0 && len(eventPointsOf(reqs[len(reqs)-1], "gone")) == 0
+		})
 		since := len(metricRequests(h.requests()))
 		h.advance(func() bool { return len(metricRequests(h.requests())) > since })
 
@@ -805,7 +804,12 @@ var _ = Describe("Event query self-metrics", func() {
 		count, restore := engine.CountEventBuilds()
 		DeferCleanup(restore)
 		h := run(func(url string) *memConfig { return newMemConfig(fastSettings(url), httpFiles()) }, primary)
-		h.advance(func() bool { return len(h.requests()) >= 3 })
+		// Tick by tick, so no export fails on a deadline that steps of the clock cut short.
+		for i := 0; len(h.requests()) < 3 || !slices.Contains(metricNames(h.srv), "pgotlp_query_runs_total") ||
+			!slices.Contains(metricNames(h.srv), "pgotlp_query_last_duration_seconds"); i++ {
+			Expect(i).To(BeNumerically("<", 30), "no job run exported")
+			h.exportTick()
+		}
 
 		exporters, pipelines, loops := count()
 		Expect([]int{exporters, pipelines, loops}).To(Equal([]int{0, 0, 0}))
@@ -1048,6 +1052,8 @@ var _ = Describe("The server log", func() {
 
 		h.cfg.set(func() { h.cfg.doc = fastSettings(h.srv.URL) })
 		h.change()
+		// Logged once the reload has stopped the logs, so at most the first request counted below predates that.
+		Eventually(func() int { return h.logged(`msg="configuration applied"`) }).Should(Equal(2))
 		n := len(metricRequests(h.requests()))
 		h.advanceBy(time.Second, func() bool { return len(metricRequests(h.requests())) >= n+3 })
 		reqs := metricRequests(h.requests())
@@ -1122,9 +1128,23 @@ var _ = Describe("The server log", func() {
 		h.cfg.set(func() { h.cfg.doc = fastSettings(h.srv.URL) })
 		h.change()
 		Eventually(func() int { return h.logged(`msg="configuration applied"`) }).Should(Equal(2))
+		// A request without pgotlp_log_files was collected after the old reader stopped; one loop sends in order.
+		h.advance(func() bool {
+			reqs := metricRequests(h.requests())
+			return len(reqs) > 0 && len(requestPoints(reqs[len(reqs)-1], "pgotlp_log_files")) == 0
+		})
+		since := len(metricRequests(h.requests()))
 		h.cfg.set(func() { h.cfg.doc = logsSettings(h.srv.URL, h.srv.URL, dir) })
 		h.change()
-		h.advance(func() bool { return builds()[3] == 2 && h.has("pgotlp_log_files", nil, 0)() })
+		// The new reader reports pgotlp_log_files after its first listing, so a file created later is new to it.
+		h.advance(func() bool {
+			if builds()[3] != 2 {
+				return false
+			}
+			return slices.ContainsFunc(metricRequests(h.requests())[since:], func(r otlptest.Request) bool {
+				return len(requestPoints(r, "pgotlp_log_files")) > 0
+			})
+		})
 		appendEntry(file, "LOG", "a")
 		h.advance(sent(h.srv, "a"))
 	})

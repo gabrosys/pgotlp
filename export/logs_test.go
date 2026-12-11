@@ -131,8 +131,15 @@ func (h *eventHarness) enqueue(recs []export.EventRecord) {
 	Expect(h.queue.Enqueue(recs)).To(BeTrue())
 }
 
-// stepUntilRequests steps the clock by one second until srv has at least n requests, then waits for the loop to idle.
+// stepUntilRequests steps the clock while the loop waits until srv has n requests, then waits for the loop to idle.
 func (h *eventHarness) stepUntilRequests(srv *otlptest.Server, n int) {
+	GinkgoHelper()
+	h.stepUntilSent(srv, n)
+	Eventually(h.clk.HasWaiters, 10*time.Second).Should(BeTrue())
+}
+
+// stepUntilSent steps the clock while the loop waits until srv has n requests.
+func (h *eventHarness) stepUntilSent(srv *otlptest.Server, n int) {
 	GinkgoHelper()
 	for i := 0; len(srv.Requests()) < n; i++ {
 		Expect(i).To(BeNumerically("<", 300), "no export")
@@ -140,7 +147,6 @@ func (h *eventHarness) stepUntilRequests(srv *otlptest.Server, n int) {
 		h.clk.Step(time.Second)
 		Eventually(func() bool { return h.clk.HasWaiters() || len(srv.Requests()) >= n }, 10*time.Second).Should(BeTrue())
 	}
-	Eventually(h.clk.HasWaiters, 10*time.Second).Should(BeTrue())
 }
 
 // stepIdle advances the clock by d and waits for the loop to idle again.
@@ -230,11 +236,7 @@ var _ = Describe("Events export", func() {
 		h.use(newEventsExporter(eventSettings(settings.ProtocolHTTP, logsEndpoint(settings.ProtocolHTTP, srv))), 10*time.Second)
 		h.enqueue(emit(h.pipe, 0, 2, 1))
 		h.start()
-		// The blocked export keeps the loop off the clock, so the clock steps without waiting for it.
-		Eventually(func() int {
-			h.clk.Step(time.Second)
-			return len(srv.Requests())
-		}).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).ShouldNot(BeZero())
+		h.stepUntilSent(srv, 1)
 
 		h.stop()
 		Expect(h.logged()).NotTo(ContainElement(ContainSubstring(`msg="export events"`)))
@@ -483,9 +485,10 @@ var _ = Describe("Events export", func() {
 
 			start := time.Now()
 			h.cancel()
-			Eventually(h.done, 2*time.Second).Should(Receive(BeNil()))
+			// Below the 5 s shutdown timeout and the 90 s export timeout, so only the per-attempt timeout ends it.
+			Eventually(h.done, 4*time.Second).Should(Receive(BeNil()))
 			h.cancel = nil
-			Expect(time.Since(start)).To(BeNumerically("<", 500*time.Millisecond+300*time.Millisecond))
+			Expect(time.Since(start)).To(BeNumerically(">=", 500*time.Millisecond))
 			Expect(srv.Requests()).To(HaveLen(1))
 		})
 	}

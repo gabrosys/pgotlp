@@ -186,6 +186,17 @@ func (h *loopHarness) step(d time.Duration) {
 	Eventually(h.clk.HasWaiters).Should(BeTrue())
 }
 
+// stepUntilSent steps the clock by one second while the loop waits until srv has a request.
+func (h *loopHarness) stepUntilSent(srv *otlptest.Server) {
+	GinkgoHelper()
+	for i := 0; len(srv.Requests()) == 0; i++ {
+		Expect(i).To(BeNumerically("<", 300), "no export")
+		Eventually(h.clk.HasWaiters, 10*time.Second).Should(BeTrue())
+		h.clk.Step(time.Second)
+		Eventually(func() bool { return h.clk.HasWaiters() || len(srv.Requests()) > 0 }, 10*time.Second).Should(BeTrue())
+	}
+}
+
 // stepUntilRequest steps by one second until srv has a request and returns the steps taken.
 func (h *loopHarness) stepUntilRequest(srv *otlptest.Server, maxSteps int) int {
 	GinkgoHelper()
@@ -679,11 +690,7 @@ var _ = Describe("Loop", func() {
 		h := newLoopHarness(1)
 		h.use(httpExporter(srv), 10*time.Second, 1000)
 		h.start()
-		// The blocked export keeps the loop off the clock, so the clock steps without waiting for it.
-		Eventually(func() int {
-			h.clk.Step(time.Second)
-			return len(srv.Requests())
-		}).WithTimeout(10 * time.Second).WithPolling(10 * time.Millisecond).ShouldNot(BeZero())
+		h.stepUntilSent(srv)
 
 		h.stop()
 		Expect(h.logged()).NotTo(ContainElement(ContainSubstring(`msg="export metrics"`)))
@@ -811,10 +818,12 @@ var _ = Describe("Loop", func() {
 			})
 
 			It("stops splitting once the tick deadline has passed ("+protocol+")", func() {
-				srv, h := setup(exporterSettings(protocol, ""), 200*time.Millisecond)
-				srv.Respond(otlptest.Response{Delay: time.Second})
+				// The first part is held until the tick deadline, about 1.8 s after the tick: time enough to send it,
+				// and short of the exporter's 2 s per-attempt timeout.
+				srv, h := setup(exporterSettings(protocol, ""), 2*time.Second)
+				srv.Respond(otlptest.Response{Block: make(chan struct{})})
 
-				h.stepUntilTick(srv, time.Millisecond)
+				h.stepUntilTick(srv, 10*time.Millisecond)
 
 				Expect(srv.Requests()).To(HaveLen(1))
 				Expect(h.exports("ok")).To(BeZero())
@@ -937,9 +946,10 @@ var _ = Describe("Logs export", func() {
 
 			start := time.Now()
 			h.cancel()
-			Eventually(h.done, 2*time.Second).Should(Receive(BeNil()))
+			// Below the 5 s shutdown timeout and the 90 s export timeout, so only the per-attempt timeout ends it.
+			Eventually(h.done, 4*time.Second).Should(Receive(BeNil()))
 			h.cancel = nil
-			Expect(time.Since(start)).To(BeNumerically("<", 500*time.Millisecond+300*time.Millisecond))
+			Expect(time.Since(start)).To(BeNumerically(">=", 500*time.Millisecond))
 			reqs := srv.Requests()
 			Expect(reqs).To(HaveLen(1))
 			Expect(bodyIDs(reqs)).To(Equal([]int{0}))

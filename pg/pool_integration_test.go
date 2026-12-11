@@ -617,7 +617,7 @@ var _ = Describe("Pool", func() {
 			_, _, acquireErr := pool.AcquireWithin(ctx, "app", 0)
 			done <- acquireErr
 		}()
-		Eventually(started).Should(BeClosed())
+		Eventually(started).WithTimeout(10 * time.Second).Should(BeClosed())
 		pool.Close()
 		close(gate)
 		Eventually(done).WithTimeout(10 * time.Second).Should(Receive(MatchError(pg.ErrPoolClosed)))

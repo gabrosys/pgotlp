@@ -344,7 +344,7 @@ func (s Settings) validateExporter() []error {
 	if e.Interval < minInterval {
 		errs = append(errs, fmt.Errorf("exporter.interval: must be at least %s, got %s", minInterval, e.Interval))
 	}
-	if err := checkExporterTimeout(e.Timeout, e.Interval); err != nil {
+	if err := CheckExporterTimeout(e.Timeout, e.Interval); err != nil {
 		errs = append(errs, fmt.Errorf("exporter.timeout: %w, got %s", err, e.Timeout))
 	}
 	if e.MaxPointsPerRequest < 1 {
@@ -389,7 +389,7 @@ func (s Settings) validateEvents() []error {
 		errs = append(errs, fmt.Errorf("events.exportInterval: must be at least %s, got %s", minInterval, e.ExportInterval))
 	}
 	timeout := s.EventsExporter().Timeout
-	if err := checkExporterTimeout(timeout, e.ExportInterval); err != nil {
+	if err := CheckExporterTimeout(timeout, e.ExportInterval); err != nil {
 		errs = append(errs, fmt.Errorf("exporter.timeout: for events, %w, got %s", err, timeout))
 	}
 	l := e.Limits
@@ -471,7 +471,7 @@ func (s Settings) validateLogs() []error {
 		errs = append(errs, fmt.Errorf("logs.exportInterval: must be at least %s, got %s", minInterval, l.ExportInterval))
 	}
 	timeout := s.LogsExporter().Timeout
-	if err := checkExporterTimeout(timeout, l.ExportInterval); err != nil {
+	if err := CheckExporterTimeout(timeout, l.ExportInterval); err != nil {
 		errs = append(errs, fmt.Errorf("exporter.timeout: for logs, %w, got %s", err, timeout))
 	}
 	lim := l.Limits
@@ -553,9 +553,9 @@ func plaintext(endpoint string) bool {
 	return err == nil && u.Scheme == "http"
 }
 
-// checkExporterTimeout checks the per-attempt timeout against the export interval. The error message gives half
-// the interval.
-func checkExporterTimeout(timeout, interval time.Duration) error {
+// CheckExporterTimeout returns an error unless the per-attempt timeout is above 0 and at most half the export
+// interval. The message gives half the interval.
+func CheckExporterTimeout(timeout, interval time.Duration) error {
 	if timeout <= 0 || timeout > interval/2 {
 		return fmt.Errorf("must be above 0 and at most half of the export interval (%s)", interval/2)
 	}

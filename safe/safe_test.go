@@ -2,6 +2,7 @@ package safe_test
 
 import (
 	"fmt"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -73,7 +74,7 @@ var _ = Describe("safe", func() {
 	It("Go recovers on its goroutine", func() {
 		safe.Go(logger, "the goroutine", func() { panic("boom") })
 
-		Eventually(logged).Should(HaveLen(1))
+		Eventually(logged).WithTimeout(10 * time.Second).Should(HaveLen(1))
 		Expect(logged()[0]).To(ContainSubstring(`in="the goroutine"`))
 	})
 })

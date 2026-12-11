@@ -107,12 +107,12 @@ func LogDir() (string, error) {
 }
 
 // WithJSONLog makes the server write its log as jsonlog files, readable by everyone and timestamped in UTC,
-// into dir on the host, and passes each of settings, such as "log_statement=all", as a -c option. Start then
-// waits for pg_isready, since the server's own log no longer reaches the container's output.
+// into dir on the host, never rotated by age, and passes each of settings, such as "log_statement=all", as a -c
+// option. Start then waits for pg_isready, since the server's own log no longer reaches the container's output.
 func WithJSONLog(dir string, settings ...string) testcontainers.CustomizeRequestOption {
 	args := []string{
 		"-c", "logging_collector=on", "-c", "log_destination=jsonlog", "-c", "log_directory=" + logDir,
-		"-c", "log_file_mode=0644", "-c", "log_timezone=UTC",
+		"-c", "log_file_mode=0644", "-c", "log_timezone=UTC", "-c", "log_rotation_age=0",
 	}
 	for _, s := range settings {
 		args = append(args, "-c", s)

@@ -10,6 +10,17 @@ import (
 	"github.com/gabrosys/pgotlp/internal/serverlog"
 )
 
+// fastest returns the shortest of three timed calls of f, so one stall of the process does not count.
+func fastest(f func()) time.Duration {
+	best := time.Duration(1<<63 - 1)
+	for range 3 {
+		start := time.Now()
+		f()
+		best = min(best, time.Since(start))
+	}
+	return best
+}
+
 var _ = Describe("Redaction", func() {
 	cases := []struct{ in, out string }{
 		{`ALTER ROLE r PASSWORD 'Secr3t'`, `ALTER ROLE r PASSWORD xxxxx`},
@@ -94,11 +105,17 @@ var _ = Describe("Redaction", func() {
 
 	It("runs in linear time", func() {
 		for _, unit := range []string{"password\n-- ", "password /* ", "password = '", "password=''x", "postgres://:", "password /* postgres://:"} {
-			in := strings.Repeat(unit, (1<<20)/len(unit))
-			start := time.Now()
-			_, err := serverlog.NewRecord(serverlog.Entry{"message": in}, time.Unix(0, 0))
-			Expect(err).NotTo(HaveOccurred())
-			Expect(time.Since(start)).To(BeNumerically("<", time.Second), unit)
+			record := func(size int) time.Duration {
+				in := strings.Repeat(unit, size/len(unit))
+				return fastest(func() {
+					_, err := serverlog.NewRecord(serverlog.Entry{"message": in}, time.Unix(0, 0))
+					Expect(err).NotTo(HaveOccurred())
+				})
+			}
+			small, large := record(1<<18), record(1<<20)
+
+			// 4 times the input takes about 4 times as long in linear time, 16 times in quadratic time.
+			Expect(large).To(BeNumerically("<", 10*small), "%q: 256 KiB took %s", unit, small)
 		}
 	})
 

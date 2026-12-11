@@ -50,6 +50,9 @@ type runner struct {
 	counter func(name string, attrs ...attribute.KeyValue) int64
 }
 
+// wideBand sets a 30 min tolerance, so a row from just before the first run stays in its overlap band.
+func wideBand(q *sources.EventQuery, _ *settings.EventLimits) { q.Tolerance = 30 * time.Minute }
+
 // newRunner plans ev, of sql with timestamp column ts, interval 10s and tolerance 3s, on database, with the
 // default event limits that change makes.
 func newRunner(database, sql string, change ...func(*sources.EventQuery, *settings.EventLimits)) *runner {
@@ -221,7 +224,8 @@ var _ = Describe("Event run", func() {
 	It("overlap", func(ctx SpecContext) {
 		table(ctx, "ev_overlap", "id int, ts timestamptz")
 		Expect(server.Exec(ctx, "INSERT INTO ev_overlap VALUES (1, now() - interval '1 second')")).To(Succeed())
-		r := newRunner("postgres", `SELECT id, ts FROM ev_overlap WHERE ts >= $1 AND ts < $2`)
+		// A tolerance that keeps row 1 in the overlap band however long the first run takes to start.
+		r := newRunner("postgres", `SELECT id, ts FROM ev_overlap WHERE ts >= $1 AND ts < $2`, wideBand)
 		res := r.run(ctx)
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeOK))
 		Expect(r.queue.take()).To(HaveLen(1))
@@ -238,7 +242,7 @@ var _ = Describe("Event run", func() {
 	It("overlap cap", func(ctx SpecContext) {
 		table(ctx, "ev_cap", "id int, ts timestamptz")
 		Expect(server.Exec(ctx, "INSERT INTO ev_cap VALUES (1, now() - interval '1 second'), (2, now() - interval '1 second')")).To(Succeed())
-		r := newRunner("postgres", `SELECT id, ts FROM ev_cap WHERE ts >= $1 AND ts < $2`,
+		r := newRunner("postgres", `SELECT id, ts FROM ev_cap WHERE ts >= $1 AND ts < $2`, wideBand,
 			func(_ *sources.EventQuery, l *settings.EventLimits) { l.MaxOverlapHashes = 1 })
 		Expect(r.run(ctx).Outcome).To(Equal(selfmetrics.OutcomeOK))
 		Expect(r.queue.take()).To(HaveLen(2))

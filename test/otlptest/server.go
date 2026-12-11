@@ -168,14 +168,16 @@ func (s *Server) record(r Request) Response {
 	return resp
 }
 
-// wait holds the response for its Delay and Block, or until ctx ends or the server closes.
-func (s *Server) wait(ctx context.Context, r Response) {
+// wait holds the response for its Delay and Block, or until ctx ends or the server closes. It reports false when
+// ctx ends first, so a call past its deadline never gets the scripted answer.
+func (s *Server) wait(ctx context.Context, r Response) bool {
 	if r.Delay > 0 {
 		t := time.NewTimer(r.Delay)
 		defer t.Stop()
 		select {
 		case <-t.C:
 		case <-ctx.Done():
+			return false
 		case <-s.closed:
 		}
 	}
@@ -183,9 +185,11 @@ func (s *Server) wait(ctx context.Context, r Response) {
 		select {
 		case <-r.Block:
 		case <-ctx.Done():
+			return false
 		case <-s.closed:
 		}
 	}
+	return true
 }
 
 func logsPartialSuccess(r Response) *collogpb.ExportLogsServiceResponse {
@@ -221,6 +225,11 @@ func NewHTTPAt(addr string, tlsCfg *tls.Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
+	return NewHTTPOn(lis, tlsCfg), nil
+}
+
+// NewHTTPOn starts an OTLP/HTTP receiver on lis, with TLS when tlsCfg is not nil; Close closes lis.
+func NewHTTPOn(lis net.Listener, tlsCfg *tls.Config) *Server {
 	s := newServer()
 	hs := &httptest.Server{Listener: lis, Config: &http.Server{Handler: http.HandlerFunc(s.serveHTTP)}} //nolint:gosec // test receiver
 	if tlsCfg != nil {
@@ -231,7 +240,7 @@ func NewHTTPAt(addr string, tlsCfg *tls.Config) (*Server, error) {
 	}
 	s.URL = hs.URL
 	s.stop = hs.Close
-	return s, nil
+	return s
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -247,7 +256,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := s.record(req)
-	s.wait(r.Context(), resp)
+	if !s.wait(r.Context(), resp) {
+		return
+	}
 
 	if resp.HTTPStatus != 0 && resp.HTTPStatus != http.StatusOK {
 		for k, vs := range resp.Header {
@@ -347,6 +358,11 @@ func NewGRPCAt(addr string, tlsCfg *tls.Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
+	return NewGRPCOn(lis, tlsCfg), nil
+}
+
+// NewGRPCOn starts an OTLP/gRPC receiver on lis, with TLS when tlsCfg is not nil; Close closes lis.
+func NewGRPCOn(lis net.Listener, tlsCfg *tls.Config) *Server {
 	s := newServer()
 	opts := []grpc.ServerOption{grpc.StatsHandler(encodingRecorder{})}
 	scheme := "http://"
@@ -369,7 +385,7 @@ func NewGRPCAt(addr string, tlsCfg *tls.Config) (*Server, error) {
 		gs.Stop()
 		<-served
 	}
-	return s, nil
+	return s
 }
 
 func (m *metricsService) Export(ctx context.Context, in *colmetricpb.ExportMetricsServiceRequest) (*colmetricpb.ExportMetricsServiceResponse, error) {
@@ -413,7 +429,9 @@ func (s *Server) answerGRPC(ctx context.Context, req Request) (Response, error) 
 		}
 	}
 	resp := s.record(req)
-	s.wait(ctx, resp)
+	if !s.wait(ctx, resp) {
+		return resp, status.FromContextError(ctx.Err()).Err() //nolint:wrapcheck // gRPC sends the status as is
+	}
 	if resp.Code != codes.OK {
 		return resp, status.Error(resp.Code, "otlptest: "+resp.Code.String()) //nolint:wrapcheck // gRPC sends the status as is
 	}

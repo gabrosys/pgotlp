@@ -248,7 +248,8 @@ var _ = Describe("Executor", func() {
 		defer cancel()
 		start := time.Now()
 		res := slow.Run(deadline, job)
-		Expect(time.Since(start)).To(BeNumerically("<", 2*time.Second))
+		// Before the 4 s statement_timeout; the message below shows the deadline's cancel ended it.
+		Expect(time.Since(start)).To(BeNumerically("<", l.QueryTimeout))
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeTimeout), "error: %v", res.Err)
 		var pgErr *pgconn.PgError
 		Expect(errors.As(res.Err, &pgErr)).To(BeTrue(), "error: %v", res.Err)
@@ -292,10 +293,12 @@ var _ = Describe("Executor", func() {
 			g.Expect(n).To(Equal(1))
 		}).WithContext(ctx).WithPolling(100 * time.Millisecond).Should(Succeed())
 
-		start := time.Now()
 		res := exec.Run(ctx, jobFor("SELECT 'a' AS datname, count(*) AS value FROM public.lock_probe"))
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeTimeout), "error: %v", res.Err)
-		Expect(time.Since(start)).To(BeNumerically("<", l.LockTimeout+time.Second))
+		// lock_not_available: lock_timeout ended the wait, not the 1 s statement_timeout (57014).
+		var pgErr *pgconn.PgError
+		Expect(errors.As(res.Err, &pgErr)).To(BeTrue(), "error: %v", res.Err)
+		Expect(pgErr.Code).To(Equal("55P03"))
 
 		wg.Wait()
 		Expect(<-holder).To(Succeed())
