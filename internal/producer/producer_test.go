@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/bubble"
 	"github.com/gabrosys/pgotlp/internal/clock"
 	"github.com/gabrosys/pgotlp/internal/clock/clocktest"
 	"github.com/gabrosys/pgotlp/internal/logctx"
@@ -345,7 +346,8 @@ var _ = Describe("Producer", func() {
 			Expect(calls).To(Equal(2))
 		})
 
-		It("skips the samples of an extra still running at the deadline and starts no other call until it returns", func() {
+		// In a bubble, so the wait for extra takes exactly half the time left and no stall of the process counts.
+		bubble.It("skips the samples of an extra still running at the deadline and starts no other call until it returns", func() {
 			put("q", queries.Sample{Metric: "g", Kind: queries.KindGauge, Value: 1})
 			release := make(chan struct{})
 			var calls atomic.Int32
@@ -373,8 +375,9 @@ var _ = Describe("Producer", func() {
 
 			start := time.Now()
 			Expect(names(200 * time.Millisecond)).To(Equal([]string{"g"}))
+			Expect(time.Since(start)).To(Equal(100 * time.Millisecond))
 			Expect(names(200 * time.Millisecond)).To(Equal([]string{"g"}))
-			Expect(time.Since(start)).To(BeNumerically("<", time.Second))
+			Expect(time.Since(start)).To(Equal(100*time.Millisecond), "a call still running makes Produce wait no more")
 			Expect(calls.Load()).To(Equal(int32(1)))
 
 			close(release)

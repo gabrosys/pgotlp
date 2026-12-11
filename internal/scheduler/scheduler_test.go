@@ -653,20 +653,22 @@ var _ = Describe("Scheduler", func() {
 	})
 })
 
-// On the fake clock outside a bubble, so the wall-clock bound measures the count's cost.
+// On the fake clock outside a bubble: a run that overruns by 100 years misses about 3*10^15 runs of 1µs, which a
+// count that loops per missed run would not finish.
 var _ = Describe("Scheduler on a fake clock", func() {
 	It("counts missed runs in constant time", func() {
+		const overrun = 100 * 365 * 24 * time.Hour
 		clk := clocktest.New(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
 		DeferCleanup(clock.Set(clk))
 		h := newHarness()
-		h.hook = func(context.Context, planner.Job) { clk.Step(1000 * time.Hour) }
-		h.s.Update(plan(job("a", "q", time.Second)))
+		h.hook = func(context.Context, planner.Job) { clk.Step(overrun) }
+		h.s.Update(plan(job("a", "q", time.Microsecond)))
 		h.start()
 		DeferCleanup(h.stop)
 		Eventually(clk.HasWaiters).Should(BeTrue())
-		clk.Step(time.Second)
+		clk.Step(time.Microsecond)
 
-		Eventually(h.skipList).WithTimeout(100 * time.Millisecond).Should(HaveLen(1))
-		Expect(h.skipList()[0].missed).To(Equal(3_600_000))
+		Eventually(h.skipList).WithTimeout(10 * time.Second).Should(HaveLen(1))
+		Expect(h.skipList()[0].missed).To(Equal(int(overrun / time.Microsecond)))
 	})
 })
