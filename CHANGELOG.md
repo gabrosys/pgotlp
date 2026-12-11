@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/gabrosys/pgotlp/compare/v0.2.2...v0.2.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **export:** stabilize timeout handling and tests ([#8](https://github.com/gabrosys/pgotlp/issues/8)) ([0877aa9](https://github.com/gabrosys/pgotlp/commit/0877aa9b2b87a6f2515a4295acfa8925e0faa644))
+
 ## [0.2.2](https://github.com/gabrosys/pgotlp/compare/v0.2.1...v0.2.2) (2026-12-10)
 
 
