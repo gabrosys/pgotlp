@@ -826,3 +826,17 @@ var _ = Describe("LogsExporter", func() {
 		Expect(err).To(MatchError(ContainSubstring("exporter.timeout: for logs, must be above 0 and at most half of the export interval (4s), got 5s")))
 	})
 })
+
+var _ = Describe("CheckExporterTimeout", func() {
+	It("accepts a timeout above 0 and up to half the interval", func() {
+		Expect(settings.CheckExporterTimeout(time.Nanosecond, 10*time.Second)).To(Succeed())
+		Expect(settings.CheckExporterTimeout(5*time.Second, 10*time.Second)).To(Succeed())
+	})
+
+	It("rejects a timeout of 0, below 0 or above half the interval", func() {
+		for _, timeout := range []time.Duration{0, -time.Second, 5*time.Second + 1} {
+			Expect(settings.CheckExporterTimeout(timeout, 10*time.Second)).
+				To(MatchError("must be above 0 and at most half of the export interval (5s)"))
+		}
+	})
+})
