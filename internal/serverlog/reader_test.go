@@ -19,6 +19,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/gabrosys/pgotlp/internal/clock"
+	"github.com/gabrosys/pgotlp/internal/clock/clocktest"
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/serverlog"
 	"github.com/gabrosys/pgotlp/safe"
@@ -236,7 +238,8 @@ func (h *harness) run() (stop func()) {
 	}()
 	stop = sync.OnceFunc(func() {
 		cancel()
-		Eventually(done).WithTimeout(3 * time.Second).Should(BeClosed())
+		// A stuck poll holds Run for the real stopWait of 2 s; the rest is room for a loaded machine.
+		Eventually(done).WithTimeout(10 * time.Second).Should(BeClosed())
 	})
 	DeferCleanup(stop)
 	return stop
@@ -739,17 +742,32 @@ var _ = Describe("Reader", func() {
 	})
 
 	It("stop while blocked", func() {
+		clk := clocktest.New(time.Now())
+		DeferCleanup(clock.Set(clk))
 		h := newHarness(nil)
 		st := newStuck()
 		h.r.SetOpen(st.open)
-		stop := h.run()
+		ctx, cancel := context.WithCancel(h.ctx)
+		DeferCleanup(cancel)
+		done := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(done)
+			h.r.Run(ctx)
+		}()
 		Eventually(h.stats.Polls).Should(BeNumerically(">=", 1))
 		h.add("a.json", "one")
+		Eventually(clk.HasWaiters).Should(BeTrue())
+		clk.Step(100 * time.Millisecond)
 		Eventually(st.waiting.Load).Should(BeEquivalentTo(1))
-		start := time.Now()
-		stop()
-		// 2 s of stopWait, and room for the race detector on a slow machine.
-		Expect(time.Since(start)).To(BeNumerically("<=", 2*time.Second+500*time.Millisecond))
+
+		cancel()
+		// The stuck poll arms no timer, so the one armed now is the wait at shutdown.
+		Eventually(clk.HasWaiters).Should(BeTrue())
+		clk.Step(serverlog.StopWait - time.Nanosecond)
+		Consistently(done, 100*time.Millisecond).ShouldNot(BeClosed())
+		clk.Step(time.Nanosecond)
+		Eventually(done).Should(BeClosed())
 	})
 
 	It("one stuck poll at a time", func() {
