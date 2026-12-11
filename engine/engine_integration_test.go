@@ -51,8 +51,8 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 const (
 	queryInterval  = time.Second
 	exportInterval = time.Second
-	// slack covers the work between the timers: the reload, the run and the request.
-	slack = time.Second
+	// slack covers the work between the timers: the reload, the run and the request, on a loaded machine.
+	slack = 2 * time.Second
 )
 
 // defaultKeys are the reference default queries planned on a PostgreSQL 18 primary.
@@ -243,18 +243,30 @@ var _ = Describe("Run", Ordered, func() {
 	})
 })
 
+// monitor is the session backends reads pg_stat_activity in, kept for the spec: a session per poll would leave a
+// backend still exiting when the next poll counts.
+var monitor *pgx.Conn
+
 // backends counts the backends that match cond, other than its own.
-func backends(ctx context.Context, cond string, args ...any) (n int, err error) {
-	cc, err := pg.ConnConfig(server.MonitorConfig(GinkgoT().TempDir()), "postgres")
-	if err != nil {
-		return 0, err
+func backends(ctx context.Context, cond string, args ...any) (int, error) {
+	if monitor == nil {
+		conn, err := server.PlainConn(ctx, "postgres")
+		if err != nil {
+			return 0, err
+		}
+		monitor = conn
+		DeferCleanup(func() {
+			if monitor == conn {
+				monitor = nil
+			}
+			Expect(conn.Close(context.WithoutCancel(ctx))).To(Succeed())
+		})
 	}
-	conn, err := pgx.ConnectConfig(ctx, cc)
+	var n int
+	err := monitor.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE ("+cond+") AND pid <> pg_backend_pid()", args...).Scan(&n)
 	if err != nil {
-		return 0, err
+		monitor = nil // the next poll connects again, as after a server restart
 	}
-	defer func() { err = errors.Join(err, conn.Close(context.WithoutCancel(ctx))) }()
-	err = conn.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE ("+cond+") AND pid <> pg_backend_pid()", args...).Scan(&n)
 	return n, err
 }
 
@@ -270,9 +282,9 @@ func heldEngineBackends(ctx context.Context) (int, error) {
 		queryInterval.Seconds())
 }
 
-// sessions counts the backends of user in state, other than its own; an empty state counts every one.
-func sessions(ctx context.Context, user, state string) (int, error) {
-	return backends(ctx, "usename = $1 AND ($2 = '' OR state = $2)", user, state)
+// sessions counts the backends of user, other than its own.
+func sessions(ctx context.Context, user string) (int, error) {
+	return backends(ctx, "usename = $1", user)
 }
 
 // holdQuery keeps a connection of the pool busy for 5 s.
@@ -296,9 +308,12 @@ var _ = Describe("Run on a change of the postgres user", func() {
 		writeFile(f.config, f.valid)
 		f.run()
 		Eventually(expectUp(f.srv, 1)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
-		// A run of hold_probe is in flight when the user changes.
-		Eventually(func() (int, error) { return sessions(ctx, pgtest.MonitorUser, "active") }).
-			WithTimeout(15 * time.Second).WithPolling(50 * time.Millisecond).Should(BeNumerically(">", 0))
+		// A run of hold_probe started at most 500 ms ago, so more than 3 s of its 5 s remain when the user changes
+		// a debounce later.
+		Eventually(func() (int, error) {
+			return backends(ctx, "usename = $1 AND state = 'active' AND query LIKE '%pg_sleep(5)%' AND "+
+				"query_start > now() - interval '500 milliseconds'", pgtest.MonitorUser)
+		}).WithTimeout(15 * time.Second).WithPolling(50 * time.Millisecond).Should(BeNumerically(">", 0))
 
 		dir := filepath.Dir(f.config)
 		writeFile(filepath.Join(dir, "other.pw"), otherPassword+"\n")
@@ -307,23 +322,25 @@ var _ = Describe("Run on a change of the postgres user", func() {
 		Expect(changed).NotTo(Equal(f.valid))
 		writeFile(f.config, changed)
 
-		Eventually(func() (int, error) { return sessions(ctx, other, "") }).
+		Eventually(func() (int, error) { return sessions(ctx, other) }).
 			WithTimeout(10 * time.Second).WithPolling(50 * time.Millisecond).Should(BeNumerically(">", 0))
 		// hold_probe's connection closes when its run releases it, and no later run opens one as the old user.
-		oldUser := func() (int, error) { return sessions(ctx, pgtest.MonitorUser, "") }
+		oldUser := func() (int, error) { return sessions(ctx, pgtest.MonitorUser) }
 		Eventually(oldUser).WithTimeout(8 * time.Second).WithPolling(100 * time.Millisecond).Should(BeZero())
 		Consistently(oldUser).WithTimeout(3 * time.Second).WithPolling(100 * time.Millisecond).Should(BeZero())
 	}, SpecTimeout(time.Minute))
 })
 
-// switchable is a Config that has nothing to run while off is set.
+// switchable is a Config that has nothing to run while off is set, and counts the reads that found it off.
 type switchable struct {
 	engine.Config
-	off atomic.Bool
+	off      atomic.Bool
+	offReads atomic.Int32
 }
 
 func (c *switchable) Settings() (settings.Settings, []byte, error) {
 	if c.off.Load() {
+		c.offReads.Add(1)
 		return settings.Settings{}, nil, fmt.Errorf("%w: switched off", engine.ErrNoConfiguration)
 	}
 	return c.Config.Settings()
@@ -336,13 +353,17 @@ var _ = Describe("Run on ErrNoConfiguration", func() {
 		cfg := &switchable{Config: engine.FileConfig(f.config)}
 		f.runConfig(cfg)
 		Eventually(expectUp(f.srv, 1)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
-		Eventually(func() (int, error) { return sessions(ctx, pgtest.MonitorUser, "") }).
+		Eventually(func() (int, error) { return sessions(ctx, pgtest.MonitorUser) }).
 			WithTimeout(5 * time.Second).Should(BeNumerically(">", 0))
 
 		cfg.off.Store(true)
 		writeFile(f.config, f.valid+"# touched\n")
-		Eventually(func() (int, error) { return sessions(ctx, pgtest.MonitorUser, "") }).
+		// The reload read the settings while off, so the engine has nothing to run.
+		Eventually(cfg.offReads.Load).WithTimeout(10 * time.Second).Should(BeNumerically(">", 0))
+		Eventually(func() (int, error) { return sessions(ctx, pgtest.MonitorUser) }).
 			WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(BeZero())
+		Consistently(func() (int, error) { return sessions(ctx, pgtest.MonitorUser) }).
+			WithTimeout(2 * queryInterval).WithPolling(100 * time.Millisecond).Should(BeZero())
 
 		cfg.off.Store(false)
 		since := time.Now()

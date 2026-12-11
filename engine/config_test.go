@@ -318,17 +318,18 @@ type harness struct {
 	srv *otlptest.Server
 	rec *logtest.Recorder // the engine's log lines
 
-	mu          sync.Mutex      // guards rounds, factsTimers, loopTimers and debounces
-	debounces   int             // the debounce timers the engine armed
-	rounds      []time.Time     // when each facts round started
-	factsTimers []time.Duration // what the engine armed its facts timer with, in order
-	loopTimers  []time.Duration // what the events export loops armed their tick timers with, in order
-	stopOnce    sync.Once
-	stopEngine  func() // cancels the engine and waits for RunWith to return
+	mu            sync.Mutex      // guards rounds, factsTimers, loopTimers, metricsTimers and debounces
+	debounces     int             // the debounce timers the engine armed
+	rounds        []time.Time     // when each facts round started
+	factsTimers   []time.Duration // what the engine armed its facts timer with, in order
+	loopTimers    []time.Duration // what the events export loops armed their tick timers with, in order
+	metricsTimers []time.Duration // what the metrics export loop armed its tick timers with, in order
+	stopOnce      sync.Once
+	stopEngine    func() // cancels the engine and waits for RunWith to return
 }
 
-// factsClock is the fake clock; it records each timer the engine's setFactsTimer and run and the events
-// export loops create.
+// factsClock is the fake clock; it records each timer the engine's setFactsTimer and run and the events and
+// metrics export loops create.
 type factsClock struct {
 	*clocktest.Fake
 	h *harness
@@ -360,6 +361,12 @@ func (c factsClock) NewTimer(d time.Duration) clock.Timer {
 		if strings.HasSuffix(f.Function, "export.(*EventLoop).Run") {
 			c.h.mu.Lock()
 			c.h.loopTimers = append(c.h.loopTimers, d)
+			c.h.mu.Unlock()
+			break
+		}
+		if strings.HasSuffix(f.Function, "export.(*Loop).Run") {
+			c.h.mu.Lock()
+			c.h.metricsTimers = append(c.h.metricsTimers, d)
 			c.h.mu.Unlock()
 			break
 		}
@@ -525,6 +532,21 @@ func (h *harness) eventLoopTimers() []time.Duration {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.loopTimers)
+}
+
+// exportTick steps the clock by the wait the metrics export loop armed last, and returns once the loop armed its
+// next one: the tick starts at its own time, with its whole deadline, and no step lands while it runs.
+func (h *harness) exportTick() {
+	GinkgoHelper()
+	metricsTimers := func() []time.Duration {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return slices.Clone(h.metricsTimers)
+	}
+	Eventually(metricsTimers).ShouldNot(BeEmpty())
+	armed := metricsTimers()
+	h.clk.Step(armed[len(armed)-1])
+	Eventually(metricsTimers).WithTimeout(10 * time.Second).Should(HaveLen(len(armed) + 1))
 }
 
 // debounceTimers counts the debounce timers the engine armed.
@@ -1022,7 +1044,8 @@ var _ = Describe("An engine on an in-memory Config", func() {
 			c.readFails = map[string]int{"/mem/headers": 2}
 			return c
 		}, unreachable)
-		h.advance(func() bool { return len(h.requests()) >= 1 })
+		// Without a step of the clock, no debounce ends in a second reload that reads the file again.
+		Eventually(func() int { return h.logged(`msg="configuration applied"`) }).Should(Equal(1))
 		Expect(h.logged("create the exporter")).To(Equal(0))
 	})
 
@@ -1176,6 +1199,8 @@ var _ = Describe("An engine on an in-memory Config", func() {
 			return c
 		}, unreachable)
 		Eventually(func() int { return h.logged("recovered from a panic") }).Should(Equal(1))
+		// Logged once the retry timer is armed.
+		Eventually(func() int { return h.logged(`msg="watch the configuration"`) }).Should(Equal(1))
 		h.clk.Step(4900 * time.Millisecond)
 		Consistently(h.cfg.watchCalls, 100*time.Millisecond).Should(Equal(1))
 		h.clk.Step(100 * time.Millisecond)
