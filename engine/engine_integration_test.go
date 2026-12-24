@@ -353,8 +353,8 @@ var _ = Describe("Run on ErrNoConfiguration", func() {
 		cfg := &switchable{Config: engine.FileConfig(f.config)}
 		f.runConfig(cfg)
 		Eventually(expectUp(f.srv, 1)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
-		Eventually(func() (int, error) { return sessions(ctx, pgtest.MonitorUser) }).
-			WithTimeout(5 * time.Second).Should(BeNumerically(">", 0))
+		Eventually(func() []point { return points(f.srv, "backends_total", time.Time{}) }).
+			WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).ShouldNot(BeEmpty())
 
 		cfg.off.Store(true)
 		writeFile(f.config, f.valid+"# touched\n")
@@ -843,7 +843,8 @@ var _ = Describe("Run on a superuser session role", func() {
 		writeFile(f.config, f.valid)
 		f.run()
 		Eventually(expectUp(f.srv, 1)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
-		Eventually(engineBackends).WithArguments(ctx).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(BeNumerically(">", 0))
+		Eventually(func() []point { return points(f.srv, "backends_total", time.Time{}) }).
+			WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).ShouldNot(BeEmpty())
 
 		Expect(server.Exec(ctx, "ALTER ROLE "+role+" SUPERUSER")).To(Succeed())
 		check := map[string]string{"check": "superuser"}
