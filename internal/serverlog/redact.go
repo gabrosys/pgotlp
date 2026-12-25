@@ -1,8 +1,6 @@
 package serverlog
 
-import (
-	"strings"
-)
+import "strings"
 
 // mask replaces a redacted password.
 const mask = "xxxxx"
@@ -15,13 +13,23 @@ var uriSchemes = [...]string{"postgresql://", "postgres://"}
 
 // redact replaces with mask the string literal after the keyword PASSWORD or SSLPASSWORD, with the comments
 // before it, the value of password= or sslpassword= in a connection string, and the password of a postgresql://
-// or postgres:// URI. It returns s itself when nothing matches, and runs in time linear in len(s).
+// or postgres:// URI. It returns s itself when nothing matches. Where the text allows several ends of a password it
+// takes the latest, so a mask can cover another keyword: that one's password extends the mask.
 func redact(s string) string {
 	var b strings.Builder
-	done := 0        // s[:done] is in b
-	keywordStop := 0 // a keyword before keywordStop is in comments already skipped
+	done := 0                    // s[:done] is in b
+	maskStart, maskEnd := -1, -1 // the last mask, not in b yet
+	var commentStop [2]int       // by reading of \n, the end of the comments already skipped: the scan stays linear
+	plainStop := 0               // the end of the last unquoted value, which is also that of any that starts in it
+	flush := func() {
+		if maskStart >= 0 {
+			b.WriteString(s[done:maskStart])
+			b.WriteString(mask)
+			done = maskEnd
+		}
+	}
 	// A URI's search stops at the next '/', and every scheme holds one, so the searches never overlap.
-	for i := 0; i < len(s); i++ {
+	for i := 0; i < len(s) && maskEnd < len(s); i++ {
 		var start, end int
 		switch n := uriScheme(s, i); {
 		case n > 0:
@@ -29,33 +37,41 @@ func redact(s string) string {
 			if start, end, ok = uriPassword(s, i+n); !ok {
 				continue
 			}
-		case i < keywordStop || !keywordAt(s, i):
+		case !keywordAt(s, i):
 			continue
 		default:
-			j := skipSpace(s, i+len(keyword))
-			if j < len(s) && s[j] == '=' {
-				start = skipSpace(s, j+1)
-				end = connValueEnd(s, start)
+			start = skipSQLSpace(s, i+len(keyword))
+			if i >= min(commentStop[0], commentStop[1]) && start < len(s) && s[start] == '=' {
+				start = skipSpace(s, start+1)
+				end = connValueEnd(s, start, &plainStop)
+				if quote := skipSQLSpace(s, start); quote > start {
+					end = max(end, connValueEnd(s, quote, &plainStop))
+				}
 			} else {
-				lit := skipComments(s, j)
-				start, end = j, literalEnd(s, lit)
-				if end == lit {
-					keywordStop = lit // a keyword in the comments skipped is not looked at again: the scan stays linear
-					continue
+				for r, stop := range commentStop {
+					if i >= stop {
+						stop = skipComments(s, start, r == 1)
+						commentStop[r] = stop
+						if e := literalEnd(s, stop); e > stop {
+							end = max(end, e)
+						}
+					}
 				}
 			}
-			if end == start {
+			if end <= start {
 				continue
 			}
 		}
-		b.WriteString(s[done:start])
-		b.WriteString(mask)
-		done = end
-		i = end - 1
+		if start > maskEnd {
+			flush()
+			maskStart = start
+		}
+		maskEnd = max(maskEnd, end)
 	}
-	if done == 0 {
+	if maskStart < 0 {
 		return s
 	}
+	flush()
 	b.WriteString(s[done:])
 	return b.String()
 }
@@ -69,7 +85,19 @@ func keywordAt(s string, i int) bool {
 	if i >= 3 && strings.EqualFold(s[i-3:i], "ssl") {
 		i -= 3
 	}
-	return i == 0 || !isIdent(s[i-1])
+	return i == 0 || !isIdent(s[i-1]) || escapedSpace(s, i-2) > 0
+}
+
+// escapedSpace returns the length of the whitespace at s[i:] as escape strings write it, or 0.
+func escapedSpace(s string, i int) int {
+	j := i
+	for j >= 0 && j < len(s) && s[j] == '\\' {
+		j++
+	}
+	if j == i || j == len(s) || strings.IndexByte("nrtf", s[j]) < 0 {
+		return 0
+	}
+	return j + 1 - i
 }
 
 // uriScheme returns the length of the URI scheme at s[i:], in any case, or 0.
@@ -103,19 +131,20 @@ func uriPassword(s string, i int) (start, end int, ok bool) {
 }
 
 // literalEnd returns the end of the SQL string literal at s[i:]: '...', E'...', U&'...' or a dollar-quoted
-// string. It returns len(s) for an unterminated literal, and i when none starts at i.
+// string, also in a statement that is itself in a string literal. It returns i when none starts at i, and the later
+// end when the text allows several.
 func literalEnd(s string, i int) int {
 	if i >= len(s) {
 		return i
 	}
 	switch c := s[i]; {
-	case c == '\'':
+	case opensLiteral(s, i):
 		// With standard_conforming_strings off a backslash escapes a quote: take the later end of both readings.
-		return max(quotedEnd(s, i+1, false), quotedEnd(s, i+1, true))
-	case (c == 'E' || c == 'e') && i+1 < len(s) && s[i+1] == '\'':
-		return quotedEnd(s, i+2, true)
-	case (c == 'U' || c == 'u') && strings.HasPrefix(s[i+1:], "&'"):
-		return quotedEnd(s, i+3, false)
+		return max(quotedEnd(s, i, false), quotedEnd(s, i, true))
+	case (c == 'E' || c == 'e') && opensLiteral(s, i+1):
+		return quotedEnd(s, i+1, true)
+	case (c == 'U' || c == 'u') && strings.HasPrefix(s[i+1:], "&") && opensLiteral(s, i+2):
+		return quotedEnd(s, i+2, false)
 	case c == '$':
 		tagEnd := i + 1
 		for tagEnd < len(s) && isIdent(s[tagEnd]) && (tagEnd > i+1 || !isDigit(s[tagEnd])) {
@@ -133,17 +162,66 @@ func literalEnd(s string, i int) int {
 	return i
 }
 
-// quotedEnd returns the index after the quote that closes a literal whose text starts at s[i:]. A doubled quote
-// is a quote, and so is a backslash-escaped one when backslash is set.
+// opensLiteral reports whether a quote is at s[i:], alone or after backslashes.
+func opensLiteral(s string, i int) bool {
+	for i < len(s) && s[i] == '\\' {
+		i++
+	}
+	return i < len(s) && s[i] == '\''
+}
+
+// delimiterLen returns how many quotes delimit the literal at s[i:]: one, doubled for each literal around it. Quotes
+// that start its text make the run an odd multiple of that.
+func delimiterLen(s string, i int) int {
+	n := len(s[i:]) - len(strings.TrimLeft(s[i:], "'"))
+	return n & -n
+}
+
+// quotedEnd returns the index after the quote that closes the literal at s[i:], or len(s) when s ends first or the end
+// isn't clear. A doubled quote is a quote, and so is one after a backslash when backslash is set.
 func quotedEnd(s string, i int, backslash bool) int {
-	for i < len(s) {
+	if s[i] == '\\' {
+		return escapedEnd(s, i)
+	}
+	delimiter := s[i : i+delimiterLen(s, i)]
+	for i += len(delimiter); i < len(s); {
 		switch {
-		case backslash && s[i] == '\\':
+		case s[i] == '\\' && len(delimiter) > 1 && opensLiteral(s, i):
+			return len(s) // the literals around this one decide what the backslash means
+		case s[i] == '\\' && backslash:
 			i += 2
-		case s[i] == '\'' && i+1 < len(s) && s[i+1] == '\'':
-			i += 2
+		case s[i] != '\'':
+			i++
+		case !strings.HasPrefix(s[i:], delimiter):
+			return i // a literal around this one ends first
+		case strings.HasPrefix(s[i+len(delimiter):], delimiter):
+			i += 2 * len(delimiter)
+		default:
+			return i + len(delimiter)
+		}
+	}
+	return len(s)
+}
+
+// escapedEnd is quotedEnd for a literal in an escape string, \'...\'. Its end is clear when each quote has one
+// backslash and no quote is next to the first.
+func escapedEnd(s string, i int) int {
+	const quote = `\'`
+	if !strings.HasPrefix(s[i:], quote) || opensLiteral(s, i+len(quote)) {
+		return len(s)
+	}
+	for i += len(quote); i < len(s); {
+		switch {
+		case strings.HasPrefix(s[i:], quote+quote):
+			i += 2 * len(quote)
+		case strings.HasPrefix(s[i:], quote+"''"):
+			return len(s)
+		case strings.HasPrefix(s[i:], quote):
+			return i + len(quote)
+		case strings.HasPrefix(s[i:], "''") || s[i] == '\\' && opensLiteral(s, i):
+			return len(s)
 		case s[i] == '\'':
-			return i + 1
+			return i // the escape string ends first
 		default:
 			i++
 		}
@@ -155,9 +233,26 @@ func quotedEnd(s string, i int, backslash bool) int {
 // with doubled quotes when the connection string is itself an SQL literal, or the bytes up to whitespace or a quote
 // that can close an SQL literal: one followed by the end of s, whitespace, ')', ',' or ';'. A doubled quote inside
 // such a value is part of it.
-// A value that starts with two quotes is just those quotes, an empty value, when a lone quote comes before the
-// closing pair, or when the end of s does and whitespace, a double quote or the end of s follows them.
-func connValueEnd(s string, i int) int {
+// A value that starts with two quotes is just those quotes, an empty value, when whitespace, a double quote or the
+// end of the SQL literal or of s follows them, and no closing pair comes before the end of either.
+// Deeper in SQL literals a quoted value ends like an SQL literal does. plainStop is the end of the last unquoted value.
+func connValueEnd(s string, i int, plainStop *int) int {
+	quoted := i
+	if opensLiteral(s, i) && (s[i] == '\\' || delimiterLen(s, i) > 2) {
+		quoted = quotedEnd(s, i, true)
+	}
+	if i >= *plainStop || strings.HasPrefix(s[i:], "'") {
+		end := plainValueEnd(s, i)
+		if !strings.HasPrefix(s[i:], "'") {
+			*plainStop = end
+		}
+		return max(quoted, end)
+	}
+	return max(quoted, *plainStop)
+}
+
+// plainValueEnd is connValueEnd for a value in at most one SQL literal.
+func plainValueEnd(s string, i int) int {
 	quote := ""
 	switch {
 	case strings.HasPrefix(s[i:], "''"):
@@ -167,6 +262,8 @@ func connValueEnd(s string, i int) int {
 	}
 	for j := i + len(quote); j < len(s); j++ {
 		switch {
+		case quote == "''" && strings.HasPrefix(s[j:], `\\''`):
+			return len(s) // in an escape string the value goes on
 		case s[j] == '\\':
 			j++
 			if quote != "'" && strings.HasPrefix(s[j:], "''") {
@@ -174,8 +271,11 @@ func connValueEnd(s string, i int) int {
 			}
 		case quote != "" && strings.HasPrefix(s[j:], quote):
 			return j + len(quote)
-		case quote == "''" && s[j] == '\'':
-			return i + 2 // the SQL literal ends first
+		case quote == "''" && s[j] == '\'': // the SQL literal ends first
+			if j == i+2 || isSpace(s[i+2]) || s[i+2] == '"' {
+				return i + 2
+			}
+			return j
 		case quote == "" && strings.HasPrefix(s[j:], "''"):
 			j++ // a quote doubled in an SQL literal
 		case quote == "" && (isSpace(s[j]) || s[j] == '\'' && closesLiteral(s, j+1)):
@@ -193,17 +293,16 @@ func closesLiteral(s string, i int) bool {
 	return i == len(s) || isSpace(s[i]) || strings.IndexByte("),;", s[i]) >= 0
 }
 
-// skipComments returns the index after the whitespace and SQL comments at s[i:].
-func skipComments(s string, i int) int {
+// skipComments returns the index after the whitespace and SQL comments at s[i:]. With escaped, \n ends a -- comment, as
+// in an escape string.
+func skipComments(s string, i int, escaped bool) int {
 	for {
-		i = skipSpace(s, i)
+		i = skipSQLSpace(s, i)
 		switch {
 		case strings.HasPrefix(s[i:], "--"):
-			k := strings.IndexByte(s[i:], '\n')
-			if k < 0 {
-				return len(s)
+			for i < len(s) && s[i] != '\n' && (!escaped || !strings.HasPrefix(s[i:], `\n`)) {
+				i++
 			}
-			i += k + 1
 		case strings.HasPrefix(s[i:], "/*"):
 			i = blockEnd(s, i+2)
 		default:
@@ -231,6 +330,18 @@ func blockEnd(s string, i int) int {
 		}
 	}
 	return len(s)
+}
+
+// skipSQLSpace returns the index after the whitespace at s[i:], some of it escaped.
+func skipSQLSpace(s string, i int) int {
+	for {
+		i = skipSpace(s, i)
+		n := escapedSpace(s, i)
+		if n == 0 {
+			return i
+		}
+		i += n
+	}
 }
 
 func skipSpace(s string, i int) int {
