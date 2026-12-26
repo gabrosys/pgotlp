@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4](https://github.com/gabrosys/pgotlp/compare/v0.2.3...v0.2.4) (2026-12-26)
+
+
+### Bug Fixes
+
+* **serverlog:** redact passwords in nested SQL ([#12](https://github.com/gabrosys/pgotlp/issues/12)) ([97aa5fc](https://github.com/gabrosys/pgotlp/commit/97aa5fc7f22b9c49b64dc66688ea013d20256889))
+
 ## [0.2.3](https://github.com/gabrosys/pgotlp/compare/v0.2.2...v0.2.3) (2026-12-11)
 
 
