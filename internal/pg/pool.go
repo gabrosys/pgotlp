@@ -43,7 +43,7 @@ var ErrConnect = errors.New("cannot connect")
 var ErrNoSlot = errors.New("no connection slot")
 
 // Pool hands out connections to databases of one server, with at most maxConns open in total. A release closes the
-// connection, except that AcquireShared's can keep one idle per database for up to 100 ms.
+// connection, except that AcquireShared's can keep one idle per lane for up to 100 ms.
 type Pool struct {
 	cfg        Config
 	guard      string
@@ -60,12 +60,22 @@ type Pool struct {
 	total int
 	// waiting counts the callers that wait for a slot.
 	waiting int
-	// idle holds the kept connection of a database.
-	idle   map[string]session
+	// slow counts the AcquireShared callers of a slow lane that have a connection or wait for a slot.
+	slow int
+	// slowWaiting counts the ones that wait until slow is below its limit.
+	slowWaiting int
+	// idle holds the kept connection of a lane.
+	idle   map[Lane]session
 	failed map[string]*backoff
 	closed bool
 	// changed is closed and replaced whenever a slot becomes available.
 	changed chan struct{}
+}
+
+// Lane names the runs of one database that share a connection.
+type Lane struct {
+	Database string
+	Slow     bool // at most maxConns - 1 connections, or the only one, are in use by slow lanes
 }
 
 // session is an open connection.
@@ -93,7 +103,7 @@ func NewPool(c Config, maxConns int, log *slog.Logger, maxBackoff time.Duration)
 		maxBackoff: defaultMaxBackoff,
 		maxIdle:    maxSharedIdle,
 		failed:     make(map[string]*backoff),
-		idle:       make(map[string]session),
+		idle:       make(map[Lane]session),
 		changed:    make(chan struct{}),
 		log:        logctx.OrDiscard(log),
 	}
@@ -122,34 +132,38 @@ func (p *Pool) AcquireWithin(ctx context.Context, database string, maxWait time.
 	return s.conn, s.close, nil
 }
 
-// AcquireShared is AcquireWithin, except that it returns the idle connection of database when there is one, after it
+// AcquireShared is AcquireWithin, except that it returns the idle connection of l when there is one, after it
 // has reset the session's role, settings and advisory locks. When the reset fails or takes longer than 2s it closes
 // that connection and dials. release(true) keeps the connection for an AcquireShared of the next 100ms, unless it is in
 // a transaction, has been open for 3s, a caller waits for a slot or the pool is closed; then, and with release(false),
 // it is closed. An idle connection holds its slot until a caller at the cap takes it. Call CloseIdle when no
-// AcquireShared follows within 100ms.
-func (p *Pool) AcquireShared(ctx context.Context, database string, maxWait time.Duration) (conn *pgx.Conn, release func(keep bool), err error) {
-	s, err := p.acquire(ctx, database, acquireOptions{shared: true, backoff: true, maxWait: maxWait})
+// AcquireShared follows within 100ms. A slow lane also waits, within the same maxWait, while the slow lanes use as many
+// connections as they may.
+func (p *Pool) AcquireShared(ctx context.Context, l Lane, maxWait time.Duration) (conn *pgx.Conn, release func(keep bool), err error) {
+	s, err := p.acquire(ctx, l.Database, acquireOptions{shared: true, slow: l.Slow, backoff: true, maxWait: maxWait})
 	if err != nil {
 		return nil, nil, err
 	}
 	var once sync.Once
 	return s.conn, func(keep bool) {
 		once.Do(func() {
-			if !keep || !p.keep(s, database) {
+			if l.Slow {
+				defer p.freeSlow()
+			}
+			if !keep || !p.keep(s, l) {
 				s.close()
 			}
 		})
 	}, nil
 }
 
-// CloseIdle closes the idle connection of database, if there is one, and frees its slot.
-func (p *Pool) CloseIdle(ctx context.Context, database string) {
+// CloseIdle closes the idle connection of l, if there is one, and frees its slot.
+func (p *Pool) CloseIdle(ctx context.Context, l Lane) {
 	p.mu.Lock()
-	s, ok := p.takeIdleLocked(database)
+	s, ok := p.takeIdleLocked(l)
 	p.mu.Unlock()
 	if ok {
-		p.release(ctx, s.conn, database)
+		p.release(ctx, s.conn, l.Database)
 	}
 }
 
@@ -164,17 +178,28 @@ func (p *Pool) AcquireNow(ctx context.Context, database string) (*pgx.Conn, func
 }
 
 type acquireOptions struct {
-	shared  bool          // take the database's idle connection
+	shared  bool          // take the lane's idle connection
+	slow    bool          // count as a slow lane
 	backoff bool          // fail while the database waits before the next connect
 	maxWait time.Duration // for a slot; 0 or less: no limit
 }
 
-func (p *Pool) acquire(ctx context.Context, database string, o acquireOptions) (session, error) {
+func (p *Pool) acquire(ctx context.Context, database string, o acquireOptions) (s session, err error) {
 	var giveUp <-chan time.Time // nil blocks forever: no limit
 	if o.maxWait > 0 {
 		timer := time.NewTimer(o.maxWait)
 		defer timer.Stop()
 		giveUp = timer.C
+	}
+	if o.slow {
+		if err := p.takeSlow(ctx, giveUp); err != nil {
+			return session{}, err
+		}
+		defer func() {
+			if s.conn == nil { // also after a panic of the caller's ReadFile
+				p.freeSlow()
+			}
+		}()
 	}
 	for {
 		p.mu.Lock()
@@ -184,7 +209,7 @@ func (p *Pool) acquire(ctx context.Context, database string, o acquireOptions) (
 		}
 
 		if o.shared {
-			if s, ok := p.takeIdleLocked(database); ok {
+			if s, ok := p.takeIdleLocked(Lane{database, o.slow}); ok {
 				p.mu.Unlock()
 				if err := reset(ctx, s.conn); err != nil {
 					p.log.Debug("reset connection", "database", database, "error", err.Error())
@@ -209,20 +234,52 @@ func (p *Pool) acquire(ctx context.Context, database string, o acquireOptions) (
 		for other := range p.idle {
 			s, _ := p.takeIdleLocked(other)
 			p.mu.Unlock()
-			p.closeConn(ctx, s.conn, other)
+			p.closeConn(ctx, s.conn, other.Database)
 			return p.dial(ctx, database)
 		}
-		wait := p.changed
-		p.waiting++
-		p.mu.Unlock()
-		err := waitForSlot(ctx, wait, giveUp)
-		p.mu.Lock()
-		p.waiting--
-		p.mu.Unlock()
-		if err != nil {
+		if err := p.waitLocked(ctx, &p.waiting, giveUp); err != nil {
 			return session{}, err
 		}
 	}
+}
+
+// takeSlow counts the caller in slow, once that is below its limit.
+func (p *Pool) takeSlow(ctx context.Context, giveUp <-chan time.Time) error {
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return ErrPoolClosed
+		}
+		if p.slow < max(1, p.maxConns-1) {
+			p.slow++
+			p.mu.Unlock()
+			return nil
+		}
+		if err := p.waitLocked(ctx, &p.slowWaiting, giveUp); err != nil {
+			return err
+		}
+	}
+}
+
+func (p *Pool) freeSlow() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.slow--
+	p.notifyLocked()
+}
+
+// waitLocked waits for the next change of a slot, counted in waiters meanwhile. Call it with mu held; it returns
+// without it.
+func (p *Pool) waitLocked(ctx context.Context, waiters *int, giveUp <-chan time.Time) error {
+	changed := p.changed
+	*waiters++
+	p.mu.Unlock()
+	err := waitForSlot(ctx, changed, giveUp)
+	p.mu.Lock()
+	*waiters--
+	p.mu.Unlock()
+	return err
 }
 
 // waitForSlot waits until changed is closed. It returns ErrNoSlot when giveUp fires first.
@@ -251,42 +308,42 @@ func reset(ctx context.Context, conn *pgx.Conn) error {
 	return nil
 }
 
-// keep makes s the idle connection of database and reports whether it did.
-func (p *Pool) keep(s session, database string) bool {
+// keep makes s the idle connection of l and reports whether it did.
+func (p *Pool) keep(s session, l Lane) bool {
 	if s.conn.IsClosed() || s.conn.PgConn().TxStatus() != 'I' || clock.Since(s.opened) >= maxSharedAge {
 		return false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, taken := p.idle[database]; taken || p.closed || p.waiting > 0 {
+	if _, taken := p.idle[l]; taken || p.closed || p.waiting > 0 || l.Slow && p.slowWaiting > 0 {
 		return false
 	}
 	conn := s.conn
-	s.expiry = time.AfterFunc(p.maxIdle, func() { p.expire(conn, database) })
-	p.idle[database] = s
+	s.expiry = time.AfterFunc(p.maxIdle, func() { p.expire(conn, l) })
+	p.idle[l] = s
 	return true
 }
 
-// expire closes conn if it is still the idle connection of database.
-func (p *Pool) expire(conn *pgx.Conn, database string) {
+// expire closes conn if it is still the idle connection of l.
+func (p *Pool) expire(conn *pgx.Conn, l Lane) {
 	p.mu.Lock()
-	if p.idle[database].conn != conn {
+	if p.idle[l].conn != conn {
 		p.mu.Unlock()
 		return
 	}
-	s, _ := p.takeIdleLocked(database)
+	s, _ := p.takeIdleLocked(l)
 	p.closing.Add(1)
 	p.mu.Unlock()
 	defer p.closing.Done()
-	safe.Call(p.log, "close the idle connection to "+database, s.close)
+	safe.Call(p.log, "close the idle connection to "+l.Database, s.close)
 }
 
-// takeIdleLocked removes the idle connection of database from the pool and returns it.
-func (p *Pool) takeIdleLocked(database string) (session, bool) {
-	s, ok := p.idle[database]
+// takeIdleLocked removes the idle connection of l from the pool and returns it.
+func (p *Pool) takeIdleLocked(l Lane) (session, bool) {
+	s, ok := p.idle[l]
 	if ok {
 		s.expiry.Stop()
-		delete(p.idle, database)
+		delete(p.idle, l)
 	}
 	return s, ok
 }
@@ -392,9 +449,9 @@ func (p *Pool) release(ctx context.Context, conn *pgx.Conn, database string) {
 func (p *Pool) Close() {
 	p.mu.Lock()
 	p.closed = true
-	for database := range p.idle {
-		s, _ := p.takeIdleLocked(database)
-		p.closing.Go(func() { safe.Call(p.log, "close the idle connection to "+database, s.close) })
+	for l := range p.idle {
+		s, _ := p.takeIdleLocked(l)
+		p.closing.Go(func() { safe.Call(p.log, "close the idle connection to "+l.Database, s.close) })
 	}
 	p.notifyLocked()
 	p.mu.Unlock()

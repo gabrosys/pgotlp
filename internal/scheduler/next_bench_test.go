@@ -18,12 +18,12 @@ func BenchmarkNext(b *testing.B) {
 			p.Jobs = append(p.Jobs, planner.Job{Query: "q" + strconv.Itoa(q), Database: "db" + strconv.Itoa(d), Interval: time.Hour})
 		}
 	}
-	s := New(rand.New(rand.NewPCG(1, 2)), func(context.Context, planner.Job) {}, func(planner.Job, int) {}, func(context.Context, string) {}) //nolint:gosec // seeded jitter for the benchmark
+	s := New(rand.New(rand.NewPCG(1, 2)), func(context.Context, planner.Job, bool) (time.Duration, bool) { return 0, true }, func(planner.Job, int) {}, func(context.Context, string, bool) {}) //nolint:gosec // seeded jitter for the benchmark
 	s.Update(p)
 	now := time.Now()
 	for b.Loop() {
 		s.mu.Lock()
-		s.next("db0", now)
+		s.next(lane{database: "db0"}, now)
 		s.mu.Unlock()
 	}
 }

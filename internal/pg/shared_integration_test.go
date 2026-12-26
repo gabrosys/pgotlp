@@ -35,7 +35,7 @@ var _ = Describe("Pool with a shared connection", func() {
 
 	shared := func(ctx context.Context, database string) (*pgx.Conn, func(bool), uint32) {
 		GinkgoHelper()
-		conn, release, err := pool.AcquireShared(ctx, database, 10*time.Second)
+		conn, release, err := pool.AcquireShared(ctx, pg.Lane{Database: database}, 10*time.Second)
 		Expect(err).NotTo(HaveOccurred())
 		return conn, release, backendPID(ctx, conn)
 	}
@@ -78,6 +78,120 @@ var _ = Describe("Pool with a shared connection", func() {
 			defer releaseOwn()
 			Expect(backendPID(ctx, conn)).NotTo(Equal(pid))
 		})
+	})
+
+	Describe("slow runs", func() {
+		slow := func(ctx context.Context, database string, maxWait time.Duration) (func(bool), uint32, error) {
+			conn, release, err := pool.AcquireShared(ctx, pg.Lane{Database: database, Slow: true}, maxWait)
+			if err != nil {
+				return nil, 0, err
+			}
+			return release, backendPID(ctx, conn), nil
+		}
+
+		It("leave one connection of 3 to the other callers, and take a free one of their own again", func(ctx SpecContext) {
+			newPool(3)
+			releaseApp, appPID, err := slow(ctx, "app", time.Second)
+			Expect(err).NotTo(HaveOccurred())
+			releasePostgres, _, err := slow(ctx, "postgres", time.Second)
+			Expect(err).NotTo(HaveOccurred())
+			defer releasePostgres(false)
+
+			third := make(chan error, 1)
+			started := time.Now()
+			go func() {
+				defer GinkgoRecover()
+				_, _, err := slow(ctx, "template1", 2*time.Second)
+				third <- err
+			}()
+			Eventually(pool.SlowWaiting).WithTimeout(time.Second).Should(Equal(1))
+			_, release, pid := shared(ctx, "app")
+			release(true)
+			_, release, again := shared(ctx, "app")
+			Expect(again).To(Equal(pid), "a waiting slow run must not cost the normal lane its connection")
+			release(false)
+			conn, releaseNow, err := pool.AcquireNow(ctx, "app")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(conn.Ping(ctx)).To(Succeed())
+			releaseNow()
+
+			Eventually(third).WithTimeout(5 * time.Second).Should(Receive(MatchError(pg.ErrNoSlot)))
+			Expect(time.Since(started)).To(BeNumerically(">=", 2*time.Second))
+
+			releaseApp(true)
+			releaseApp, again, err = slow(ctx, "app", time.Second)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(again).To(Equal(appPID))
+			releaseApp(false)
+		}, SpecTimeout(30*time.Second))
+
+		It("give their connection to a slow run that waits", func(ctx SpecContext) {
+			newPool(2)
+			release, _, err := slow(ctx, "app", time.Second)
+			Expect(err).NotTo(HaveOccurred())
+			done := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				releaseWaiter, _, err := slow(ctx, "postgres", 10*time.Second)
+				if err == nil {
+					releaseWaiter(false)
+				}
+				done <- err
+			}()
+			Eventually(pool.SlowWaiting).WithTimeout(time.Second).Should(Equal(1))
+			release(true)
+			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(BeNil()))
+			Expect(pool.FreeSlots()).To(Equal(2), "the first connection was closed, not kept")
+		}, SpecTimeout(30*time.Second))
+
+		It("have an idle connection of their own beside the normal lane's", func(ctx SpecContext) {
+			newPool(3)
+			_, releaseNormal, normalPID := shared(ctx, "app")
+			releaseSlow, slowPID, err := slow(ctx, "app", time.Second)
+			Expect(err).NotTo(HaveOccurred())
+			releaseNormal(true)
+			releaseSlow(true)
+			Expect(pool.FreeSlots()).To(Equal(1))
+
+			_, releaseNormal, again := shared(ctx, "app")
+			Expect(again).To(Equal(normalPID))
+			releaseNormal(true)
+			releaseSlow, again, err = slow(ctx, "app", time.Second)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(again).To(Equal(slowPID))
+			releaseSlow(true)
+
+			pool.CloseIdle(ctx, pg.Lane{Database: "app", Slow: true})
+			_, releaseNormal, again = shared(ctx, "app")
+			Expect(again).To(Equal(normalPID))
+			releaseNormal(false)
+		})
+
+		It("get the only connection of a pool of 1, also after a failed connect", func(ctx SpecContext) {
+			newPool(1)
+			_, _, err := slow(ctx, "no_such_database", time.Second)
+			Expect(err).To(MatchError(pg.ErrConnect))
+			release, _, err := slow(ctx, "app", time.Second)
+			Expect(err).NotTo(HaveOccurred())
+			release(false)
+			Expect(pool.FreeSlots()).To(Equal(1))
+		})
+
+		It("fail when the pool is closed while they wait", func(ctx SpecContext) {
+			newPool(2)
+			release, _, err := slow(ctx, "app", time.Second)
+			Expect(err).NotTo(HaveOccurred())
+			defer release(false)
+			done := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				_, _, err := slow(ctx, "postgres", 0)
+				done <- err
+			}()
+			Eventually(pool.SlowWaiting).WithTimeout(time.Second).Should(Equal(1))
+			pool.Close()
+			Eventually(done).WithTimeout(5 * time.Second).Should(Receive(MatchError(pg.ErrPoolClosed)))
+		}, SpecTimeout(30*time.Second))
 	})
 
 	Describe("shared connection closing", func() {
@@ -129,7 +243,7 @@ var _ = Describe("Pool with a shared connection", func() {
 				Eventually(done, 5*time.Second).Should(Receive(BeNil()))
 			},
 			Entry("in AcquireShared", func(ctx context.Context) (*pgx.Conn, func(), error) {
-				conn, release, err := pool.AcquireShared(ctx, "postgres", 0)
+				conn, release, err := pool.AcquireShared(ctx, pg.Lane{Database: "postgres"}, 0)
 				return conn, func() { release(false) }, err
 			}),
 			Entry("in AcquireNow", func(ctx context.Context) (*pgx.Conn, func(), error) { return pool.AcquireNow(ctx, "app") }),
@@ -151,11 +265,11 @@ var _ = Describe("Pool with a shared connection", func() {
 			releasePostgres(true)
 			Expect(pool.FreeSlots()).To(BeZero())
 
-			pool.CloseIdle(ctx, "app")
+			pool.CloseIdle(ctx, pg.Lane{Database: "app"})
 			Expect(app.IsClosed()).To(BeTrue())
 			Expect(postgres.IsClosed()).To(BeFalse())
 			Expect(pool.FreeSlots()).To(Equal(1))
-			pool.CloseIdle(ctx, "app") // nothing is idle there
+			pool.CloseIdle(ctx, pg.Lane{Database: "app"}) // nothing is idle there
 
 			pool.Close()
 			Expect(postgres.IsClosed()).To(BeTrue())

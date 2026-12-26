@@ -71,6 +71,8 @@ type Result struct {
 type Executor struct {
 	pool   *pg.Pool
 	limits settings.Limits
+	slow   bool                // the lane the runs take
+	held   func(time.Duration) // see InLane; nil outside one
 	// cancel asks the server to stop the statement running on conn.
 	cancel func(context.Context, *pgx.Conn) error
 }
@@ -100,6 +102,14 @@ func Classify(err error) selfmetrics.Outcome {
 		return selfmetrics.OutcomeTimeout
 	}
 	return selfmetrics.OutcomeError
+}
+
+// InLane returns an Executor whose runs take the slow or the normal lane of their database, and which tells held how
+// long a run had its connection. A run without a connection tells it nothing.
+func (e *Executor) InLane(slow bool, held func(time.Duration)) *Executor {
+	in := *e
+	in.slow, in.held = slow, held
+	return &in
 }
 
 // collectFunc reads the result of job's query in tx into res and reports whether a cap stopped it.
@@ -157,14 +167,13 @@ func FactsTimeout(l settings.Limits) time.Duration {
 
 // run waits for a pool slot for at most the job's interval (the query timeout without one), then runs the job
 // under a deadline that starts when the run has its connection. An ok run leaves its connection to the next run of
-// the database. pastDeadline reports that this deadline had
-// passed when run returned.
+// its lane. pastDeadline reports that this deadline had passed when run returned.
 func (e *Executor) run(ctx context.Context, job planner.Job, res *Result, collect collectFunc) (pastDeadline bool, err error) {
 	maxWait := job.Interval
 	if maxWait <= 0 {
 		maxWait = e.limits.QueryTimeout
 	}
-	conn, release, err := e.pool.AcquireShared(ctx, job.Database, maxWait)
+	conn, release, err := e.pool.AcquireShared(ctx, pg.Lane{Database: job.Database, Slow: e.slow}, maxWait)
 	if err != nil {
 		if errors.Is(err, pg.ErrNoSlot) {
 			return false, fmt.Errorf("query %s on database %s could not get a connection within %s: %w",
@@ -176,8 +185,13 @@ func (e *Executor) run(ctx context.Context, job planner.Job, res *Result, collec
 	}
 	rctx, cancel := context.WithTimeout(ctx, RunTimeout(e.limits))
 	defer cancel()
-	ok := false // also after a panic
-	defer func() { release(ok) }()
+	ok, connected := false, clock.Now() // not ok after a panic either
+	defer func() {
+		if e.held != nil {
+			e.held(clock.Since(connected))
+		}
+		release(ok)
+	}()
 
 	err = e.inTransaction(rctx, conn, job, res, collect)
 	ok = err == nil && res.Outcome == selfmetrics.OutcomeOK

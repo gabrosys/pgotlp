@@ -1,4 +1,4 @@
-// Package scheduler runs planned jobs at their intervals, one worker per database.
+// Package scheduler runs planned jobs at their intervals, one worker per database and lane.
 package scheduler
 
 import (
@@ -18,18 +18,27 @@ const (
 	MaxInitialDelay = 10 * time.Second
 	// MaxJitter caps the random delay added to each interval.
 	MaxJitter = time.Second
-	// maxIdle is how soon the next run of a database is due for its worker not to report it idle.
+	// maxIdle is how soon the next run of a lane is due for its worker not to report it idle.
 	maxIdle = 100 * time.Millisecond
+	// slowRun is how long a run holds its connection for its job to take the slow lane.
+	slowRun = time.Second
 )
 
-// RunFunc runs one job. ctx is derived from the context passed to Run.
-type RunFunc func(ctx context.Context, job planner.Job)
+// RunFunc runs one job in the slow or the normal lane of its database and returns how long the run held its
+// connection; connected is false when it had none. ctx is derived from the context passed to Run.
+type RunFunc func(ctx context.Context, job planner.Job, slow bool) (held time.Duration, connected bool)
 
 // SkipFunc reports that missed runs of job fell due while a run was in progress.
 type SkipFunc func(job planner.Job, missed int)
 
-// IdleFunc reports that no run of database is due soon after its last one.
-type IdleFunc func(ctx context.Context, database string)
+// IdleFunc reports that no run of a lane of database is due soon after its last one.
+type IdleFunc func(ctx context.Context, database string, slow bool)
+
+// lane is the normal or the slow lane of a database; each runs one job at a time.
+type lane struct {
+	database string
+	slow     bool
+}
 
 // jobKey names a job of one database; an event query and a metric query may share a key.
 type jobKey struct {
@@ -49,6 +58,7 @@ type entry struct {
 	batch *batch
 	round time.Time // the due time of the batch's round the next run belongs to
 	due   time.Time // round, or one interval after the last start when that is later
+	slow  bool      // the last run with a connection held it for slowRun or longer
 }
 
 // before reports whether e runs before o: a due entry first, of two due ones the one whose following run is due
@@ -85,7 +95,7 @@ type Scheduler struct {
 	mu      sync.Mutex // guards every field below, including rnd
 	rnd     *rand.Rand
 	jobs    map[string]map[jobKey]*entry // by database
-	workers map[string]*worker
+	workers map[lane]*worker
 	ctx     context.Context // set by Run and used to start workers from Update
 	started bool
 	stopped bool
@@ -99,12 +109,12 @@ func New(rnd *rand.Rand, run RunFunc, skip SkipFunc, idle IdleFunc) *Scheduler {
 		skip:    skip,
 		idle:    idle,
 		jobs:    map[string]map[jobKey]*entry{},
-		workers: map[string]*worker{},
+		workers: map[lane]*worker{},
 	}
 }
 
 // Update swaps the plan. A job with the same Query, Database, Interval and Fingerprint keeps its batch and next due
-// time; the other jobs of one Database and Interval form a new batch.
+// time; the other jobs of one Database and Interval form a new batch. A job that keeps its Fingerprint keeps its lane.
 // Jobs with a non-positive Interval are ignored.
 func (s *Scheduler) Update(p planner.Plan) {
 	s.mu.Lock()
@@ -126,7 +136,9 @@ func (s *Scheduler) Update(p planner.Plan) {
 		if next[j.Database] == nil {
 			next[j.Database] = map[jobKey]*entry{}
 		}
-		if old, ok := s.jobs[j.Database][k]; ok && old.job.Interval == j.Interval && old.job.Fingerprint == j.Fingerprint {
+		old := s.jobs[j.Database][k]
+		same := old != nil && old.job.Fingerprint == j.Fingerprint
+		if same && old.job.Interval == j.Interval {
 			old.job = j
 			next[j.Database][k] = old
 			continue
@@ -137,7 +149,7 @@ func (s *Scheduler) Update(p planner.Plan) {
 			b = &batch{due: now.Add(s.randDuration(min(j.Interval, MaxInitialDelay)))}
 			batches[bk] = b
 		}
-		next[j.Database][k] = &entry{job: j, batch: b, round: b.due, due: b.due}
+		next[j.Database][k] = &entry{job: j, batch: b, round: b.due, due: b.due, slow: same && old.slow}
 		touched[j.Database] = struct{}{}
 	}
 	for db, jobs := range s.jobs {
@@ -153,22 +165,20 @@ func (s *Scheduler) Update(p planner.Plan) {
 		return
 	}
 	for db := range touched {
-		if w, ok := s.workers[db]; ok {
-			w.poke()
-		} else if len(s.jobs[db]) > 0 {
-			s.spawn(db)
-		}
+		s.ensure(lane{db, false})
+		s.ensure(lane{db, true})
 	}
 }
 
-// Run starts one worker per database in the plan and blocks until ctx is done.
-// It returns after every running job has returned. Call it once: a second call starts a second worker per database.
+// Run starts one worker per lane with a job in the plan and blocks until ctx is done.
+// It returns after every running job has returned. Call it once: a second call starts a second worker per lane.
 func (s *Scheduler) Run(ctx context.Context) {
 	s.mu.Lock()
 	s.started = true
 	s.ctx = ctx
 	for db := range s.jobs {
-		s.spawn(db)
+		s.ensure(lane{db, false})
+		s.ensure(lane{db, true})
 	}
 	s.mu.Unlock()
 
@@ -191,40 +201,48 @@ func (w *worker) poke() {
 	}
 }
 
-// spawn starts the worker of db. Call with mu held and s.ctx set.
-func (s *Scheduler) spawn(db string) {
+// ensure makes the worker of l re-read the plan, and starts one when l has a job and no worker. Call with mu held and
+// s.ctx set.
+func (s *Scheduler) ensure(l lane) {
+	if w, ok := s.workers[l]; ok {
+		w.poke()
+		return
+	}
+	if s.next(l, clock.Now()) == nil {
+		return
+	}
 	w := &worker{wake: make(chan struct{}, 1)}
-	s.workers[db] = w
+	s.workers[l] = w
 	s.wg.Add(1)
-	// Not safe.Go: work wraps each run and skip, and a dead worker would stall its database.
-	go s.work(s.ctx, db, w)
+	// Not safe.Go: work wraps each run and skip, and a dead worker would stall its lane.
+	go s.work(s.ctx, l, w)
 }
 
-// next returns the entry of db to run now, or the one to wait for when none is due. Call with mu held.
-func (s *Scheduler) next(db string, now time.Time) *entry {
+// next returns the entry of l to run now, or the one to wait for when none is due. Call with mu held.
+func (s *Scheduler) next(l lane, now time.Time) *entry {
 	var best *entry
-	for _, e := range s.jobs[db] {
-		if best == nil || e.before(best, now) {
+	for _, e := range s.jobs[l.database] {
+		if e.slow == l.slow && (best == nil || e.before(best, now)) {
 			best = e
 		}
 	}
 	return best
 }
 
-func (s *Scheduler) work(ctx context.Context, db string, w *worker) {
+func (s *Scheduler) work(ctx context.Context, l lane, w *worker) {
 	defer s.wg.Done()
 	logger := logctx.From(ctx)
 	ran := false // since the last idle call
 	idle := func() {
 		if ran {
 			ran = false
-			safe.Call(logger, "idle of "+db, func() { s.idle(ctx, db) })
+			safe.Call(logger, "idle of "+l.database, func() { s.idle(ctx, l.database, l.slow) })
 		}
 	}
 	defer idle()
 	for {
 		if ctx.Err() != nil {
-			s.exit(db)
+			s.exit(l)
 			return
 		}
 		s.mu.Lock()
@@ -233,18 +251,18 @@ func (s *Scheduler) work(ctx context.Context, db string, w *worker) {
 		default:
 		}
 		now := clock.Now()
-		e := s.next(db, now)
+		e := s.next(l, now)
+		if ran && (e == nil || e.due.Sub(now) > maxIdle) {
+			s.mu.Unlock()
+			idle()
+			continue
+		}
 		if e == nil {
-			delete(s.workers, db)
+			delete(s.workers, l)
 			s.mu.Unlock()
 			return
 		}
 		if e.due.After(now) {
-			if ran && e.due.Sub(now) > maxIdle {
-				s.mu.Unlock()
-				idle()
-				continue
-			}
 			t := clock.NewTimer(e.due.Sub(now))
 			w.timer = t
 			s.mu.Unlock()
@@ -261,51 +279,65 @@ func (s *Scheduler) work(ctx context.Context, db string, w *worker) {
 			s.mu.Unlock()
 			continue
 		}
+		s.begin(e, now)
 		j := e.job
 		s.mu.Unlock()
 
-		start := clock.Now()
 		ran = true
-		safe.Call(logger, "run of "+j.Query+" on "+j.Database, func() { s.run(ctx, j) })
+		slow := l.slow
+		safe.Call(logger, "run of "+j.Query+" on "+j.Database, func() {
+			if held, connected := s.run(ctx, j, l.slow); connected {
+				slow = held >= slowRun
+			}
+		})
 		end := clock.Now()
 		if ctx.Err() != nil {
-			s.exit(db)
+			s.exit(l)
 			return
 		}
-		if missed := s.reschedule(e, start, end); missed > 0 {
+		if missed := s.reschedule(e, end, slow); missed > 0 {
 			safe.Call(logger, "skip of "+j.Query+" on "+j.Database, func() { s.skip(j, missed) })
 		}
 	}
 }
 
-func (s *Scheduler) exit(db string) {
+func (s *Scheduler) exit(l lane) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.workers, db)
+	delete(s.workers, l)
 }
 
-// reschedule sets the next due time of e after a run that started at start and ended at end: the next round of its
-// batch or one interval after start, whichever is later, moved past end. The first entry of a batch to get there sets
-// the due time of that round. It returns the number of runs that were missed, and does nothing if e left the plan.
-func (s *Scheduler) reschedule(e *entry, start, end time.Time) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.jobs[e.job.Database][keyOf(e.job)] != e {
-		return 0
-	}
+// begin moves e to the run after the one that starts at start: in the next round of its batch or one interval after
+// start, whichever is later. The first entry of a batch to get there sets the due time of that round. Call with mu held.
+func (s *Scheduler) begin(e *entry, start time.Time) {
 	b, interval := e.batch, e.job.Interval
 	floor := start.Add(interval)
 	if !b.due.After(e.round) {
 		b.due = later(e.round.Add(interval+s.randDuration(min(interval/10, MaxJitter))), floor)
 	}
-	next := later(b.due, floor)
-	missed := 0
-	if !next.After(end) {
-		missed = int(end.Sub(next)/interval) + 1
-		next = next.Add(time.Duration(missed) * interval)
-		b.due = next
+	e.round, e.due = b.due, later(b.due, floor)
+}
+
+// reschedule ends a run of e at end: it moves e to the lane slow names and past the runs that were due by end, to the
+// newest round of its batch, and returns their number. When e left the plan during the run, it only moves the entry of
+// the same query that took its place, unless that one has another lane, where it may be running.
+func (s *Scheduler) reschedule(e *entry, end time.Time, slow bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.jobs[e.job.Database][keyOf(e.job)]
+	if cur != nil && cur.job.Fingerprint == e.job.Fingerprint && cur.slow == e.slow && cur.slow != slow {
+		cur.slow = slow
+		s.ensure(lane{cur.job.Database, slow})
 	}
-	e.round, e.due = b.due, next
+	if cur != e || e.due.After(end) {
+		return 0
+	}
+	b, interval := e.batch, e.job.Interval
+	missed := int(end.Sub(e.due)/interval) + 1
+	if !b.due.After(end) {
+		b.due = e.due.Add(time.Duration(missed) * interval)
+	}
+	e.round, e.due = b.due, b.due
 	return missed
 }
 

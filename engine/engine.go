@@ -814,26 +814,30 @@ func stopRun(l **loopRun) {
 	*l = nil
 }
 
-// runJob is the scheduler's RunFunc.
-func (e *engine) runJob(ctx context.Context, job planner.Job) {
+// runJob is the scheduler's RunFunc. With one connection every run counts as short, so the slow lane stays empty.
+func (e *engine) runJob(ctx context.Context, job planner.Job, slow bool) (held time.Duration, connected bool) {
 	r := e.currentRunner()
 	if r == nil {
-		return
+		return 0, false
 	}
-	if job.Event != nil {
-		if sink := e.events.Load(); sink != nil {
-			e.recordEvent(ctx, r.exec.RunEvent(ctx, job, &e.plan.windows, sink.limits), sink)
-		}
-		return
+	exec := r.exec.InLane(slow, func(d time.Duration) { held, connected = d, true })
+	if job.Event == nil {
+		e.record(ctx, exec.Run(ctx, job))
+	} else if sink := e.events.Load(); sink != nil {
+		e.recordEvent(ctx, exec.RunEvent(ctx, job, &e.plan.windows, sink.limits), sink)
 	}
-	e.record(ctx, r.exec.Run(ctx, job))
+	// A reload during the run may have changed the number of connections.
+	if r := e.currentRunner(); r != nil && r.spec.postgres.MaxConnections == 1 {
+		held = 0
+	}
+	return held, connected
 }
 
-// closeIdle is the scheduler's IdleFunc: it closes the connection the last run of database left. A pool swapped since
+// closeIdle is the scheduler's IdleFunc: it closes the connection the last run of the lane left. A pool swapped since
 // then has closed its own.
-func (e *engine) closeIdle(ctx context.Context, database string) {
+func (e *engine) closeIdle(ctx context.Context, database string, slow bool) {
 	if r := e.currentRunner(); r != nil {
-		r.pool.CloseIdle(ctx, database)
+		r.pool.CloseIdle(ctx, pg.Lane{Database: database, Slow: slow})
 	}
 }
 

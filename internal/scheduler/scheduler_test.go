@@ -22,8 +22,9 @@ import (
 )
 
 type runRecord struct {
-	job planner.Job
-	at  time.Time
+	job  planner.Job
+	at   time.Time
+	slow bool // the run took the slow lane
 }
 
 type skipRecord struct {
@@ -33,14 +34,18 @@ type skipRecord struct {
 
 type idleRecord struct {
 	database string
+	slow     bool
 	at       time.Time
 }
 
-// harness wires a Scheduler and records every run, skip and idle call; it runs inside a bubble.
+// harness wires a Scheduler and records every run, skip and idle call; it runs inside a bubble. A run holds a
+// connection for as long as hook takes, unless noConnection reports that it has none.
 type harness struct {
 	s        *scheduler.Scheduler
 	hook     func(ctx context.Context, job planner.Job)
 	skipHook func()
+
+	noConnection func(job planner.Job) bool
 
 	mu    sync.Mutex // guards runs, skips and idles
 	runs  []runRecord
@@ -54,13 +59,15 @@ type harness struct {
 func newHarness() *harness {
 	h := &harness{}
 	h.s = scheduler.New(seeded(),
-		func(ctx context.Context, job planner.Job) {
+		func(ctx context.Context, job planner.Job, slow bool) (time.Duration, bool) {
+			start := time.Now()
 			h.mu.Lock()
-			h.runs = append(h.runs, runRecord{job: job, at: time.Now()})
+			h.runs = append(h.runs, runRecord{job: job, at: start, slow: slow})
 			h.mu.Unlock()
 			if h.hook != nil {
 				h.hook(ctx, job)
 			}
+			return time.Since(start), h.noConnection == nil || !h.noConnection(job)
 		},
 		func(job planner.Job, missed int) {
 			h.mu.Lock()
@@ -70,10 +77,10 @@ func newHarness() *harness {
 				h.skipHook()
 			}
 		},
-		func(_ context.Context, database string) {
+		func(_ context.Context, database string, slow bool) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			h.idles = append(h.idles, idleRecord{database: database, at: time.Now()})
+			h.idles = append(h.idles, idleRecord{database: database, slow: slow, at: time.Now()})
 		})
 	return h
 }
