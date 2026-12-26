@@ -67,7 +67,7 @@ Superuser refusal. Every facts round and every run reads `rolsuper` for the sess
 
 ## Execution
 
-- The pool has at most `postgres.maxConnections` connections open at once, dials in flight included, shared by the lanes. The runs of a lane that follow each other share a connection, and each facts round opens its own. At the cap a run waits for a slot (`pg/pool.go`).
+- The pool has at most `postgres.maxConnections` connections open at once, dials in flight included, shared by the lanes. The runs of a lane that follow each other share a connection, and each facts round opens its own. At the cap a run waits for a slot (`internal/pg/pool.go`).
   - After each run the lane closes its connection when one of these holds: no other run of the lane is due within 100 ms; the connection has been open for 3 s; another run or a facts round waits for a slot; the pool was swapped; or the run ended with an error, a timeout or a cap.
   - Why: PostgreSQL's smart shutdown waits for every open session, and a session that stays open makes PostgreSQL refuse `DROP DATABASE` without `FORCE` with SQLSTATE 55006, after a wait of about 5 s. A session is idle for at most 100 ms and ends after 3 s plus the run in progress, so both wait only for that. Once either has started, PostgreSQL lets no new session into the database.
   - Between two runs on one connection the engine resets the session's role and settings and releases its advisory locks, so no query sees what an earlier one left. A connection whose reset fails is closed.

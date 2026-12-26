@@ -4,14 +4,14 @@
 
 | Package | Visibility | Role |
 |---|---|---|
-| `engine` | public | `Run`, `Options`, `Config`, `FileConfig`: the control loop that watches the configuration, plans, schedules, records results and runs the export loops. `Definitions`, `EventDefinitions`, `FactsTimeout` and `PostgresConfig` give a caller the definitions, the facts round bound and the connection settings the engine uses |
+| `engine` | public | `Run`, `Options`, `Config`, `FileConfig`: the control loop that watches the configuration, plans, schedules, records results and runs the export loops. `Definitions` and `EventDefinitions` give a caller the definitions the engine uses |
 | `settings` | public | Schema, defaults, parsing and validation of the settings |
 | `sources` | public | Loads queries files in order, keeps each file's last good version, parses event queries, and watches directories for `FileConfig` |
 | `queries` | public | Parses the queries format and turns each query into a `Definition`; converts rows into `Sample`s |
 | `events` | public | Event runs: the window state, the overlap sets and the conversion of rows into records |
-| `planner` | public | Reads the server facts (`Facts`) and turns definitions, settings and facts into jobs |
-| `pg` | public | The connection pool, the session and transaction settings, and the read-only transaction |
-| `executor` | public | `New`, `Run`, `RunEvent`: runs one query or event query on one connection under the caps, as the engine does |
+| `planner` | public | Turns definitions, settings and the server facts (`Facts`) into jobs |
+| `executor` | public | `New`, `Facts`, `Run`, `RunEvent`, `Close`: reads the server facts and runs one query or event query under the caps, as the engine does, on connections it opens itself |
+| `internal/pg` | internal | The connection pool, the session and transaction settings, and the read-only transaction |
 | `export` | public | The OTLP exporters, the export loops, and the event and log queues |
 | `selfmetrics` | public | The self-metric catalogue and its registration |
 | `internal/serverlog` | internal | The server log reader: directory polling, file positions, parsing, selection rules, redaction and the conversion of entries into records ([logs.md](logs.md)) |
@@ -116,15 +116,26 @@ There is no clock in the public API ([testing.md](testing.md#unit-tests)).
 
 ## Parts for a caller's own pipeline
 
-A caller that exports metrics of its own builds on the same parts: `selfmetrics.NewMeterProvider(reader, views...)` gives a MeterProvider with the catalogue's views followed by the caller's, `selfmetrics.RegisterExport` registers the export self-metrics on its meter, and `export.NewLoop` exports what a `ManualReader` collects on its own tick. `sources.NewLoader(read, files, sensitive, builtin)` loads queries in the order the engine uses, `builtin` first. `executor.New(pool, limits)` runs one job once, the way the engine runs it: `Run` for a query, `RunEvent` for an event query whose window an `events.Windows` holds.
+A caller that exports metrics of its own builds on the same parts: `selfmetrics.NewMeterProvider(reader, views...)` gives a MeterProvider with the catalogue's views followed by the caller's, `selfmetrics.RegisterExport` registers the export self-metrics on its meter, and `export.NewLoop` exports what a `ManualReader` collects on its own tick. `sources.NewLoader(read, files, sensitive, builtin)` loads queries in the order the engine uses, `builtin` first. `executor.New(settings, read, logger)` returns an `Executor` that connects with the `postgres` settings and reads the password file through `read`:
+
+| Method | Does |
+|---|---|
+| `Facts` | Reads the server facts from `postgres.database`, within the time of a facts round. While the session role is a superuser the error wraps `planner.ErrSuperuser` |
+| `Run` | Runs a query once, the way the engine runs it |
+| `RunEvent` | Runs an event query once, whose window an `events.Windows` holds |
+| `Close` | Closes the connections. Every later call fails |
+
+An error of `Facts` and of a run wraps `executor.ErrConnect` when no connection could be opened, so a caller tells an unreachable server from a failed query.
 
 ## PostgreSQL sessions
 
 The engine connects to one server, at `postgres.host` and `postgres.port`, as `postgres.user`. A host that starts with `/` is a Unix socket directory. The password, if any, is read from `postgres.passwordFile` through `Config.ReadFile` at every connect.
 
+The library opens every connection it uses and closes each one itself. No public function or type takes or returns a connection, a transaction or a pool, except the test helper `test/pgtest`, because the limits below hold only on a session whose start the library controls.
+
 The role needs `pg_monitor` and nothing more. The library refuses to run queries while the session role is a superuser ([engine.md](engine.md#planning)).
 
-Startup and transaction settings (`pg/config.go`):
+Startup and transaction settings (`internal/pg/config.go`):
 
 - The startup packet sets `search_path=pg_catalog, public, pg_temp`, `standard_conforming_strings=on` and `application_name=pgotlp`.
 - The connection string sets every key that pgx would otherwise take from a `PG*` environment variable or from `$HOME` (`passfile`, `sslrootcert`, `options` and the rest), and the engine replaces the runtime parameters with its own, so the process environment changes no connection.
