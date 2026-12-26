@@ -101,10 +101,93 @@ var _ = Describe("Redaction", func() {
 			"-- was postgresql://old\nALTER SUBSCRIPTION s CONNECTION 'postgresql://u:xxxxx@new/d'",
 		},
 		{`password /* postgresql://u:pw@h/d */ x`, `password /* postgresql://u:xxxxx@h/d */ x`},
+		// SQL inside a string literal: its quotes are doubled once per level, or escaped.
+		{`EXECUTE 'ALTER ROLE r PASSWORD ''s3cret'''`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx'`},
+		{`SELECT dblink_exec('c', 'ALTER ROLE r PASSWORD ''s3cret'' LOGIN')`, `SELECT dblink_exec('c', 'ALTER ROLE r PASSWORD xxxxx LOGIN')`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD ''a b''''c'' LOGIN'`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx LOGIN'`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD ''''''a'''''''`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx'`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD '' lead space'' LOGIN'`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx LOGIN'`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD E''a\''b c'' LOGIN'`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD ''a\''b c'' LOGIN'`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD U&''s3cret'' LOGIN'`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx LOGIN'`},
+		{
+			`EXECUTE 'CREATE USER MAPPING FOR u SERVER s OPTIONS (password ''pw'')'`,
+			`EXECUTE 'CREATE USER MAPPING FOR u SERVER s OPTIONS (password xxxxx)'`,
+		},
+		{
+			`DO 'BEGIN EXECUTE ''ALTER ROLE r PASSWORD ''''s3 cret'''' LOGIN''; END'`,
+			`DO 'BEGIN EXECUTE ''ALTER ROLE r PASSWORD xxxxx LOGIN''; END'`,
+		},
+		{`EXECUTE E'ALTER ROLE r PASSWORD \'s3 cret\' LOGIN'`, `EXECUTE E'ALTER ROLE r PASSWORD xxxxx LOGIN'`},
+		{`EXECUTE E'ALTER ROLE r PASSWORD \'a\'\'b c\' LOGIN'`, `EXECUTE E'ALTER ROLE r PASSWORD xxxxx LOGIN'`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD ''s3 cret`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD ''s3 cret' x`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx' x`},
+		// Levels that mix doubled and escaped quotes: the end isn't clear, so the rest is hidden.
+		{
+			`DO E'BEGIN EXECUTE \'ALTER ROLE r PASSWORD \'\'s3 cret\'\' LOGIN\'; END'`,
+			`DO E'BEGIN EXECUTE \'ALTER ROLE r PASSWORD xxxxx`,
+		},
+		{
+			`DO 'BEGIN EXECUTE E''ALTER ROLE r PASSWORD \''s3 cret\''''; END'`,
+			`DO 'BEGIN EXECUTE E''ALTER ROLE r PASSWORD xxxxx`,
+		},
+		{`EXECUTE E'EXECUTE E\'ALTER ROLE r PASSWORD \\\'s3 cret\\\'\''`, `EXECUTE E'EXECUTE E\'ALTER ROLE r PASSWORD xxxxx`},
+		{
+			`EXECUTE E'EXECUTE E\'ALTER ROLE r PASSWORD E\\\'s3\\\\\\\'cret\\\'\''`,
+			`EXECUTE E'EXECUTE E\'ALTER ROLE r PASSWORD xxxxx`,
+		},
+		// Both quotes and backslashes doubled, as quote_literal writes them.
+		{`EXECUTE E'ALTER ROLE r PASSWORD E''s3\\''cret'' LOGIN'`, `EXECUTE E'ALTER ROLE r PASSWORD xxxxx`},
+		{`SELECT dblink_connect(E'password=''s3\\''cret'' host=h')`, `SELECT dblink_connect(E'password=xxxxx`},
+		{`EXECUTE E'EXECUTE E\'ALTER ROLE r PASSWORD\\n\\\'s3cret\\\'\''`, `EXECUTE E'EXECUTE E\'ALTER ROLE r PASSWORD\\nxxxxx`},
+		// Connection strings in such levels.
+		{
+			`DO 'BEGIN EXECUTE ''CREATE SUBSCRIPTION s CONNECTION ''''host=h password=''''''''s3 cret'''''''' '''' PUBLICATION p''; END'`,
+			`DO 'BEGIN EXECUTE ''CREATE SUBSCRIPTION s CONNECTION ''''host=h password=xxxxx '''' PUBLICATION p''; END'`,
+		},
+		{`EXECUTE 'SELECT dblink_connect(''host=h password=''''s3 cret'''''')'`, `EXECUTE 'SELECT dblink_connect(''host=h password=xxxxx'')'`},
+		{`SELECT dblink_connect(E'host=h password=\'s3 cret\'')`, `SELECT dblink_connect(E'host=h password=xxxxx')`},
+		{`EXECUTE 'host=h password=''s3 cret' x`, `EXECUTE 'host=h password=xxxxx' x`},
+		// Escaped whitespace next to the keyword.
+		{`EXECUTE E'ALTER ROLE r\nPASSWORD \'s3 cret\''`, `EXECUTE E'ALTER ROLE r\nPASSWORD xxxxx'`},
+		{`EXECUTE E'ALTER ROLE r PASSWORD\n\'s3 cret\''`, `EXECUTE E'ALTER ROLE r PASSWORD\nxxxxx'`},
+		{`EXECUTE E'ALTER ROLE r PASSWORD\t\'s3 cret\''`, `EXECUTE E'ALTER ROLE r PASSWORD\txxxxx'`},
+		{`EXECUTE E'ALTER ROLE r PASSWORD -- c\n\'s3 cret\''`, `EXECUTE E'ALTER ROLE r PASSWORD xxxxx'`},
+		// Two quotes are an empty password or open one in a nested statement: where that isn't clear, more is hidden.
+		{`EXECUTE 'ALTER ROLE r PASSWORD '' s3 cret`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD '';s3 cret`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx`},
+		{`EXECUTE 'ALTER ROLE r PASSWORD '' s3 cret' x`, `EXECUTE 'ALTER ROLE r PASSWORD xxxxx' x`},
+		{`ALTER ROLE r PASSWORD '' VALID UNTIL 'x'`, `ALTER ROLE r PASSWORD xxxxx'x'`},
+		{`ALTER ROLE r PASSWORD ''`, `ALTER ROLE r PASSWORD xxxxx`},
+		{`ALTER ROLE r PASSWORD '''a b''' LOGIN`, `ALTER ROLE r PASSWORD xxxxx LOGIN`},
+		{"ALTER ROLE r PASSWORD -- \\n/* c\n's3 cret'", "ALTER ROLE r PASSWORD xxxxx"},
+		{`EXECUTE E'ALTER ROLE r PASSWORD -- c\n/* d */ \'s3 cret\''`, `EXECUTE E'ALTER ROLE r PASSWORD xxxxx'`},
+		// A keyword in text that is hidden already still counts.
+		{`ALTER ROLE a PASSWORD ''; ALTER ROLE b PASSWORD 's3 cret' x`, `ALTER ROLE a PASSWORD xxxxx x`},
+		{`ALTER ROLE a PASSWORD ''; ALTER ROLE b PASSWORD '''s3 cret''' x`, `ALTER ROLE a PASSWORD xxxxx x`},
+		{`ALTER ROLE a PASSWORD '''' ; ALTER ROLE b PASSWORD 's3 cret' x`, `ALTER ROLE a PASSWORD xxxxx x`},
+		{`OPTIONS (password '', sslpassword 's3 cret')`, `OPTIONS (password xxxxx)`},
+		{`EXECUTE 'x OPTIONS (password '''', sslpassword ''s3 cret'')'`, `EXECUTE 'x OPTIONS (password xxxxx)'`},
+		{`EXECUTE E'x OPTIONS (password \'\', sslpassword \'s3 cret\')'`, `EXECUTE E'x OPTIONS (password xxxxx`},
+		{`SELECT dblink_connect(E'password=\'\' sslpassword=\'s3 cret\'')`, `SELECT dblink_connect(E'password=xxxxx`},
+		{`SELECT dblink_connect('password='''' sslpassword=''s3 cret''')`, `SELECT dblink_connect('password=xxxxx')`},
+		{`ALTER ROLE a PASSWORD '' x 'postgresql://u:s3cret@h'`, `ALTER ROLE a PASSWORD xxxxx'postgresql://u:xxxxx@h'`},
+		// An unquoted value that starts with an escaped quote.
+		{`host=h password=\'s3'cret dbname=x`, `host=h password=xxxxx dbname=x`},
+		{`host=h password=\\\'s3'cret dbname=x`, `host=h password=xxxxx`},
+		{"EXECUTE E'ALTER ROLE r PASSWORD -- c\\n\\'s3 cret\\''\nEND", "EXECUTE E'ALTER ROLE r PASSWORD xxxxx'\nEND"},
+		{"ALTER ROLE r PASSWORD -- a\\nb\n's3 cret'", "ALTER ROLE r PASSWORD xxxxx"},
+		{`SELECT dblink_connect(E'host=h password=\n\'s3 cret\'')`, `SELECT dblink_connect(E'host=h password=xxxxx')`},
+		{`SELECT dblink_connect(E'host=h password\n=\n\'s3 cret\'')`, `SELECT dblink_connect(E'host=h password\n=xxxxx')`},
 	}
 
 	It("runs in linear time", func() {
-		for _, unit := range []string{"password\n-- ", "password /* ", "password = '", "password=''x", "postgres://:", "password /* postgres://:"} {
+		units := []string{
+			"password\n-- ", "password /* ", "password = '", "password=''x", "postgres://:", "password /* postgres://:",
+			"password ''", "password '' ", "password ''''x '", `password \'x `, "password '''' ",
+			"password=", `password=\'`, "password='' ", `password '\' `, "password /* password ", `password '; password E'\`, "password -- \\n",
+		}
+		for _, unit := range units {
 			record := func(size int) time.Duration {
 				in := strings.Repeat(unit, size/len(unit))
 				return fastest(func() {
