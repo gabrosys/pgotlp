@@ -167,7 +167,7 @@ func RunWithBrokenBookkeeping(ctx context.Context, job planner.Job, n int) (erro
 			}
 		}()
 		e.runJob(c, j)
-	}, func(planner.Job, int) {})
+	}, func(planner.Job, int) {}, e.closeIdle)
 	job.Interval = 10 * time.Millisecond
 	e.sched.Update(planner.Plan{Jobs: []planner.Job{job}})
 	e.sched.Run(rctx)

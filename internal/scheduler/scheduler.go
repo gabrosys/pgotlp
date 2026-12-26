@@ -18,6 +18,8 @@ const (
 	MaxInitialDelay = 10 * time.Second
 	// MaxJitter caps the random delay added to each interval.
 	MaxJitter = time.Second
+	// maxIdle is how soon the next run of a database is due for its worker not to report it idle.
+	maxIdle = 100 * time.Millisecond
 )
 
 // RunFunc runs one job. ctx is derived from the context passed to Run.
@@ -25,6 +27,9 @@ type RunFunc func(ctx context.Context, job planner.Job)
 
 // SkipFunc reports that missed runs of job fell due while a run was in progress.
 type SkipFunc func(job planner.Job, missed int)
+
+// IdleFunc reports that no run of database is due soon after its last one.
+type IdleFunc func(ctx context.Context, database string)
 
 // jobKey names a job of one database; an event query and a metric query may share a key.
 type jobKey struct {
@@ -48,6 +53,7 @@ type worker struct {
 type Scheduler struct {
 	run  RunFunc
 	skip SkipFunc
+	idle IdleFunc
 
 	wg sync.WaitGroup // counts the workers
 
@@ -61,11 +67,12 @@ type Scheduler struct {
 }
 
 // New returns a Scheduler that owns rnd: nothing else may use it, as the Scheduler draws from it under its lock.
-func New(rnd *rand.Rand, run RunFunc, skip SkipFunc) *Scheduler {
+func New(rnd *rand.Rand, run RunFunc, skip SkipFunc, idle IdleFunc) *Scheduler {
 	return &Scheduler{
 		rnd:     rnd,
 		run:     run,
 		skip:    skip,
+		idle:    idle,
 		jobs:    map[string]map[jobKey]*entry{},
 		workers: map[string]*worker{},
 	}
@@ -170,6 +177,14 @@ func (s *Scheduler) earliest(db string) *entry {
 func (s *Scheduler) work(ctx context.Context, db string, w *worker) {
 	defer s.wg.Done()
 	logger := logctx.From(ctx)
+	ran := false // since the last idle call
+	idle := func() {
+		if ran {
+			ran = false
+			safe.Call(logger, "idle of "+db, func() { s.idle(ctx, db) })
+		}
+	}
+	defer idle()
 	for {
 		if ctx.Err() != nil {
 			s.exit(db)
@@ -187,6 +202,11 @@ func (s *Scheduler) work(ctx context.Context, db string, w *worker) {
 			return
 		}
 		if now := clock.Now(); e.due.After(now) {
+			if ran && e.due.Sub(now) > maxIdle {
+				s.mu.Unlock()
+				idle()
+				continue
+			}
 			t := clock.NewTimer(e.due.Sub(now))
 			w.timer = t
 			s.mu.Unlock()
@@ -207,6 +227,7 @@ func (s *Scheduler) work(ctx context.Context, db string, w *worker) {
 		s.mu.Unlock()
 
 		start := clock.Now()
+		ran = true
 		safe.Call(logger, "run of "+j.Query+" on "+j.Database, func() { s.run(ctx, j) })
 		end := clock.Now()
 		if ctx.Err() != nil {

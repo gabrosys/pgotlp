@@ -311,7 +311,7 @@ func newEngine(ctx context.Context, o Options, gather func(context.Context, sett
 		return nil, errors.Join(err, e.mp.Shutdown(ctx))
 	}
 
-	e.sched = scheduler.New(e.newRand(), e.runJob, e.skipped)
+	e.sched = scheduler.New(e.newRand(), e.runJob, e.skipped, e.closeIdle)
 	e.plan = newReplanner(o.Config, o.ReservedPrefixes, o.Queries, e.stats, e.store, &e.errs, &e.eventErrs, e.sched.Update)
 	return e, nil
 }
@@ -842,6 +842,14 @@ func (e *engine) runJob(ctx context.Context, job planner.Job) {
 		return
 	}
 	e.record(ctx, r.exec.Run(ctx, job))
+}
+
+// closeIdle is the scheduler's IdleFunc: it closes the connection the last run of database left. A pool swapped since
+// then has closed its own.
+func (e *engine) closeIdle(ctx context.Context, database string) {
+	if r := e.currentRunner(); r != nil {
+		r.pool.CloseIdle(ctx, database)
+	}
 }
 
 // record stores the result of a run that is still planned and counts it.

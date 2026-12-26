@@ -35,6 +35,10 @@ const (
 	sqlstateLockNotAvail  = "55P03"
 	sqlstateInsufficient  = "42501"
 
+	// userQueryMode prepares a query for each run: one prepared for an earlier run on the same connection fails once
+	// its table has changed.
+	userQueryMode = pgx.QueryExecModeDescribeExec
+
 	// nowSQL reads the upper bound of an event run's window.
 	nowSQL = "SELECT now()"
 )
@@ -146,14 +150,15 @@ func (e *Executor) execute(ctx context.Context, job planner.Job, kind string, co
 func RunTimeout(l settings.Limits) time.Duration { return l.QueryTimeout + deadlineGrace }
 
 // run waits for a pool slot for at most the job's interval (the query timeout without one), then runs the job
-// under a deadline that starts when the run has its connection. pastDeadline reports that this deadline had
+// under a deadline that starts when the run has its connection. An ok run leaves its connection to the next run of
+// the database. pastDeadline reports that this deadline had
 // passed when run returned.
 func (e *Executor) run(ctx context.Context, job planner.Job, res *Result, collect collectFunc) (pastDeadline bool, err error) {
 	maxWait := job.Interval
 	if maxWait <= 0 {
 		maxWait = e.limits.QueryTimeout
 	}
-	conn, release, err := e.pool.AcquireWithin(ctx, job.Database, maxWait)
+	conn, release, err := e.pool.AcquireShared(ctx, job.Database, maxWait)
 	if err != nil {
 		if errors.Is(err, pg.ErrNoSlot) {
 			return false, fmt.Errorf("query %s on database %s could not get a connection within %s: %w",
@@ -165,9 +170,11 @@ func (e *Executor) run(ctx context.Context, job planner.Job, res *Result, collec
 	}
 	rctx, cancel := context.WithTimeout(ctx, RunTimeout(e.limits))
 	defer cancel()
-	defer release()
+	ok := false // also after a panic
+	defer func() { release(ok) }()
 
 	err = e.inTransaction(rctx, conn, job, res, collect)
+	ok = err == nil && res.Outcome == selfmetrics.OutcomeOK
 	res.ConnectionLost = conn.IsClosed() || (err != nil && connectionFailed(conn, err))
 	return errors.Is(rctx.Err(), context.DeadlineExceeded), err
 }
@@ -241,7 +248,7 @@ func commit(ctx context.Context, tx pgx.Tx) error {
 // predicate reads the first column of the first row as database/sql scans a sql.NullBool:
 // NULL or no row is false, and a value driver.Bool rejects is an error.
 func predicate(ctx context.Context, tx pgx.Tx, sql string) (bool, error) {
-	rows, err := tx.Query(ctx, sql, pg.ResultFormats)
+	rows, err := tx.Query(ctx, sql, userQueryMode, pg.ResultFormats)
 	if err != nil {
 		return false, fmt.Errorf("run predicate query: %w", err)
 	}
@@ -279,7 +286,7 @@ func predicate(ctx context.Context, tx pgx.Tx, sql string) (bool, error) {
 
 // collect reads the rows into res.Samples and res.Dropped, and reports whether a cap was hit.
 func (e *Executor) collect(ctx context.Context, tx pgx.Tx, job planner.Job, res *Result) (capped bool, err error) {
-	rows, err := tx.Query(ctx, job.Def.SQL, pg.ResultFormats)
+	rows, err := tx.Query(ctx, job.Def.SQL, userQueryMode, pg.ResultFormats)
 	if err != nil {
 		return false, fmt.Errorf("run query: %w", err)
 	}
@@ -377,7 +384,7 @@ func (e *Executor) collectEvents(ctx context.Context, tx pgx.Tx, job planner.Job
 	if run == nil {
 		return false, events.ErrNotPlanned
 	}
-	rows, err := tx.Query(ctx, job.Event.SQL, pg.EventResultFormats, run.Lower, run.Upper)
+	rows, err := tx.Query(ctx, job.Event.SQL, userQueryMode, pg.EventResultFormats, run.Lower, run.Upper)
 	if err != nil {
 		return false, fmt.Errorf("run event query: %w", err)
 	}
