@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0](https://github.com/gabrosys/pgotlp/compare/v0.2.4...v0.3.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* **engine:** share connections, add a slow lane ([#15](https://github.com/gabrosys/pgotlp/issues/15))
+
+### Features
+
+* **engine:** share connections, add a slow lane ([#15](https://github.com/gabrosys/pgotlp/issues/15)) ([da387a6](https://github.com/gabrosys/pgotlp/commit/da387a68aeef5df8790efb61ba2f85814205b779))
+
 ## [0.2.4](https://github.com/gabrosys/pgotlp/compare/v0.2.3...v0.2.4) (2026-12-26)
 
 
