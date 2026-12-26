@@ -19,7 +19,23 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      # A merge by GITHUB_TOKEN starts no workflow, so the next step tags it.
+      - name: Merge the release pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=$GITHUB_REPOSITORY_OWNER:release-please--branches--main" --jq '.[0].number // empty')
+          if [ -z "$n" ]; then echo "nothing to release"; exit 0; fi
+          for wait in 0 5 10 20; do # GitHub needs a moment to know that a new pull request can be merged
+            sleep "$wait"
+            if gh pr merge "$n" --repo "$GITHUB_REPOSITORY" --squash; then echo "merged #$n"; exit 0; fi
+          done
+          exit 1
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json

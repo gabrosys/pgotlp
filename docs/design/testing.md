@@ -44,4 +44,4 @@ Every workflow starts from `permissions: {}` and grants each job only what it ne
 
 ## Releases
 
-A release workflow runs on pushes to `main` (`.github/workflows/release.yml`). release-please keeps a release PR with the next semantic version, derived from Conventional Commits, and the changelog. Merging it tags `vX.Y.Z` and creates the GitHub Release. While the version is 0.x, an incompatible change bumps the minor version. It is the only workflow with write permissions.
+A release workflow runs on pushes to `main` (`.github/workflows/release.yml`). release-please keeps a release PR with the next semantic version, derived from Conventional Commits, and the changelog, and the workflow merges it by itself. The merge tags `vX.Y.Z` and creates the GitHub Release. While the version is 0.x, an incompatible change bumps the minor version. It is the only workflow with write permissions.
