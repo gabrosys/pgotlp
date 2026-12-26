@@ -12,7 +12,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/gabrosys/pgotlp/pg"
+	"github.com/gabrosys/pgotlp/internal/pg"
+	"github.com/gabrosys/pgotlp/settings"
 )
 
 var _ = Describe("GuardSQL", func() {
@@ -38,6 +39,23 @@ var _ = Describe("GuardSQL", func() {
 		Expect(strings.Count(sql, "SELECT ")).To(Equal(2))
 		Expect(sql).To(HaveSuffix("(" + pg.SuperuserSQL + ")"))
 		Expect(pg.SuperuserSQL).To(Equal("SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user"))
+	})
+})
+
+var _ = Describe("FromSettings", func() {
+	It("maps the connection settings, the timeouts and the read function", func() {
+		c := pg.FromSettings(settings.Settings{
+			Postgres: settings.Postgres{Host: "/run", Port: 5433, User: "u", PasswordFile: "/pw", SSLMode: "require"},
+			Limits:   settings.Limits{QueryTimeout: 3 * time.Second, LockTimeout: time.Second},
+		}, func(name string) ([]byte, error) { return []byte("read " + name), nil })
+		read, err := c.ReadFile("/pw")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(read)).To(Equal("read /pw"))
+		c.ReadFile = nil
+		Expect(c).To(Equal(pg.Config{
+			Host: "/run", Port: 5433, User: "u", PasswordFile: "/pw", SSLMode: "require",
+			QueryTimeout: 3 * time.Second, LockTimeout: time.Second, ConnectTimeout: 5 * time.Second,
+		}))
 	})
 })
 

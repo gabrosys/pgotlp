@@ -12,7 +12,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/gabrosys/pgotlp/pg"
+	"github.com/gabrosys/pgotlp/internal/pg"
 )
 
 const allTypesSQL = `SELECT 1::int2, 2::int4, 3::int8, 1.5::float4, 2.5::float8, 12.34::numeric,

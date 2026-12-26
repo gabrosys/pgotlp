@@ -9,8 +9,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/gabrosys/pgotlp/executor"
-	"github.com/gabrosys/pgotlp/pg"
+	"github.com/gabrosys/pgotlp/internal/executor"
+	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/selfmetrics"
@@ -26,7 +26,9 @@ var _ = Describe("Executor on a shared connection", func() {
 
 	BeforeEach(func() {
 		l = limits()
-		exec = newExecutor(newPoolOf(l, 2), l)
+		pool := newPoolOf(l, 2)
+		pool.SetMaxIdle(time.Minute) // a stall between two runs must not close the connection
+		exec = newExecutor(pool, l)
 	})
 
 	// pid is the backend of one ok run.
@@ -47,11 +49,11 @@ var _ = Describe("Executor on a shared connection", func() {
 			Expect(pid(ctx, exec)).To(Equal(first))
 		})
 
-		It("leaves no session behind on a caller's own pool", func(ctx SpecContext) {
+		It("leaves no session behind once the runs are over", func(ctx SpecContext) {
 			conn, err := server.PlainConn(ctx, "postgres")
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(func(ctx SpecContext) { Expect(conn.Close(ctx)).To(Succeed()) })
-			backend := pid(ctx, exec)
+			backend := pid(ctx, newExecutor(newPoolOf(l, 2), l))
 			Eventually(func() (n int, err error) {
 				err = conn.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE pid = $1", int(backend)).Scan(&n)
 				return n, err
@@ -61,7 +63,9 @@ var _ = Describe("Executor on a shared connection", func() {
 		DescribeTable("runs the next query on another backend after a run that didn't end ok",
 			func(ctx SpecContext, job planner.Job, outcome selfmetrics.Outcome) {
 				l.MaxRowsPerQuery = 10
-				exec = newExecutor(newPoolOf(l, 2), l)
+				pool := newPoolOf(l, 2)
+				pool.SetMaxIdle(time.Minute)
+				exec = newExecutor(pool, l)
 				first := pid(ctx, exec)
 				Expect(exec.Run(ctx, job).Outcome).To(Equal(outcome))
 				Expect(pid(ctx, exec)).NotTo(Equal(first))

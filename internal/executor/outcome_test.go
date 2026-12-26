@@ -10,8 +10,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/gabrosys/pgotlp/executor"
-	"github.com/gabrosys/pgotlp/pg"
+	"github.com/gabrosys/pgotlp/internal/executor"
+	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/selfmetrics"
 	"github.com/gabrosys/pgotlp/settings"
@@ -49,3 +49,11 @@ var _ = Describe("Run", func() {
 		Expect(res.ConnectionLost).To(BeFalse())
 	})
 })
+
+var _ = DescribeTable("FactsTimeout",
+	func(query time.Duration, want time.Duration) {
+		Expect(executor.FactsTimeout(settings.Limits{QueryTimeout: query})).To(Equal(want))
+	},
+	Entry("10 s query timeout", 10*time.Second, 29*time.Second),
+	Entry("100 ms query timeout", 100*time.Millisecond, 9200*time.Millisecond),
+)

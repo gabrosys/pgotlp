@@ -17,8 +17,8 @@ import (
 
 	"github.com/gabrosys/pgotlp/engine"
 	"github.com/gabrosys/pgotlp/events"
-	"github.com/gabrosys/pgotlp/executor"
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/executor"
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/logtest"
 	"github.com/gabrosys/pgotlp/planner"

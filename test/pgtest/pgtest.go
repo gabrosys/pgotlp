@@ -18,7 +18,7 @@ import (
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
 	"github.com/testcontainers/testcontainers-go/wait"
 
-	"github.com/gabrosys/pgotlp/pg"
+	"github.com/gabrosys/pgotlp/internal/pg"
 )
 
 const (

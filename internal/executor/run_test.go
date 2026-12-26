@@ -13,8 +13,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/gabrosys/pgotlp/executor"
-	"github.com/gabrosys/pgotlp/pg"
+	"github.com/gabrosys/pgotlp/internal/executor"
+	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/selfmetrics"

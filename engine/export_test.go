@@ -17,8 +17,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 
 	"github.com/gabrosys/pgotlp/events"
-	"github.com/gabrosys/pgotlp/executor"
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/executor"
 	"github.com/gabrosys/pgotlp/internal/producer"
 	"github.com/gabrosys/pgotlp/internal/scheduler"
 	"github.com/gabrosys/pgotlp/internal/serverlog"

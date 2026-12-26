@@ -1,15 +1,15 @@
-package planner_test
+package facts_test
 
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/gabrosys/pgotlp/planner"
+	"github.com/gabrosys/pgotlp/internal/facts"
 )
 
 var _ = DescribeTable("The wal_segment_size of the facts",
 	func(setting string, want float64, ok bool) {
-		got, err := planner.ParseWALSegmentSize(setting)
+		got, err := facts.ParseWALSegmentSize(setting)
 		if !ok {
 			Expect(err).To(MatchError(ContainSubstring("wal_segment_size")))
 			return

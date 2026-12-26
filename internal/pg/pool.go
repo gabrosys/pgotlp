@@ -36,6 +36,9 @@ const (
 // ErrPoolClosed is returned by every acquire once the pool is closed.
 var ErrPoolClosed = errors.New("connection pool is closed")
 
+// ErrConnect is what every failed connect wraps, and ErrBackoff after one.
+var ErrConnect = errors.New("cannot connect")
+
 // ErrNoSlot is returned by AcquireWithin and AcquireShared when no slot came free within maxWait.
 var ErrNoSlot = errors.New("no connection slot")
 
@@ -99,6 +102,10 @@ func NewPool(c Config, maxConns int, log *slog.Logger, maxBackoff time.Duration)
 	}
 	return p
 }
+
+// SetMaxIdle replaces the 100 ms a kept connection stays idle, for tests that a slow machine must not disturb. Call it
+// before the first acquire.
+func (p *Pool) SetMaxIdle(d time.Duration) { p.maxIdle = d }
 
 // Guard returns GuardSQL of the pool's Config, to run after each BEGIN.
 func (p *Pool) Guard() string { return p.guard }
@@ -191,7 +198,7 @@ func (p *Pool) acquire(ctx context.Context, database string, o acquireOptions) (
 		if b := p.failed[database]; o.backoff && b != nil && clock.Now().Before(b.retryAt) {
 			last := b.last
 			p.mu.Unlock()
-			return session{}, fmt.Errorf("database %s: %w: %w", database, ErrBackoff, last)
+			return session{}, fmt.Errorf("%w: %w", ErrBackoff, last)
 		}
 
 		if p.total < p.maxConns {
@@ -286,13 +293,24 @@ func (p *Pool) takeIdleLocked(database string) (session, bool) {
 
 // dial opens a connection in a slot acquire has taken.
 func (p *Pool) dial(ctx context.Context, database string) (session, error) {
+	returned := false
+	defer func() {
+		if !returned { // the caller's ReadFile panicked
+			p.mu.Lock()
+			p.total--
+			p.notifyLocked()
+			p.mu.Unlock()
+		}
+	}()
 	conn, err := p.connect(ctx, database)
+	returned = true
 	if err != nil {
 		// ConnectError.Config holds the password; keep only the cause.
 		var ce *pgconn.ConnectError
 		if errors.As(err, &ce) {
 			err = ce.Unwrap()
 		}
+		err = fmt.Errorf("%w to database %s as %s: %w", ErrConnect, database, p.cfg.User, err)
 	}
 
 	p.mu.Lock()
@@ -311,7 +329,7 @@ func (p *Pool) dial(ctx context.Context, database string) (session, error) {
 			b.last = err
 		}
 		p.mu.Unlock()
-		return session{}, fmt.Errorf("connect to database %s as %s: %w", database, p.cfg.User, err)
+		return session{}, err
 	}
 	delete(p.failed, database)
 	closed := p.closed

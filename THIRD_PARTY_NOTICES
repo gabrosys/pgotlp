@@ -1,4 +1,4 @@
-pg/values.go contains code from pgx v5.13.0 (github.com/jackc/pgx), under this license:
+internal/pg/values.go contains code from pgx v5.13.0 (github.com/jackc/pgx), under this license:
 
 Copyright (c) 2013-2021 Jack Christensen
 

@@ -1,6 +1,6 @@
 //go:build integration
 
-package planner_test
+package facts_test
 
 import (
 	"context"
@@ -13,7 +13,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/gabrosys/pgotlp/pg"
+	"github.com/gabrosys/pgotlp/internal/facts"
+	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/test/pgtest"
 )
@@ -43,7 +44,7 @@ func serverVersion(ctx context.Context) string {
 	return strings.Fields(version)[0]
 }
 
-var _ = Describe("GatherFacts", func() {
+var _ = Describe("Gather", func() {
 	It("reads the version, the recovery state and the connectable databases", func(ctx SpecContext) {
 		pool := pg.NewPool(server.MonitorConfig(GinkgoT().TempDir()), 1, nil, 0)
 		DeferCleanup(pool.Close)
@@ -51,7 +52,7 @@ var _ = Describe("GatherFacts", func() {
 		Expect(err).NotTo(HaveOccurred())
 		defer release()
 
-		f, err := planner.GatherFacts(ctx, conn, pool.Guard())
+		f, err := facts.Gather(ctx, conn, pool.Guard())
 		Expect(err).NotTo(HaveOccurred())
 		major, minor, ok := strings.Cut(serverVersion(ctx), ".")
 		Expect(ok).To(BeTrue())
@@ -68,7 +69,7 @@ var _ = Describe("GatherFacts", func() {
 		conn, release, err := pool.AcquireWithin(ctx, "postgres", 0)
 		Expect(err).NotTo(HaveOccurred())
 		defer release()
-		f, err := planner.GatherFacts(ctx, conn, pool.Guard())
+		f, err := facts.Gather(ctx, conn, pool.Guard())
 		Expect(err).NotTo(HaveOccurred())
 		return f
 	}
@@ -121,7 +122,7 @@ var _ = Describe("GatherFacts", func() {
 		Expect(err).NotTo(HaveOccurred())
 		defer release()
 
-		f, err := planner.GatherFactsWith(ctx, conn, pool.Guard(), map[string]string{
+		f, err := facts.GatherWith(ctx, conn, pool.Guard(), map[string]string{
 			"track_io_timing":     "track_io_timing",
 			"track_wal_io_timing": "no_such_setting",
 		})
@@ -145,7 +146,7 @@ var _ = Describe("GatherFacts", func() {
 		Expect(err).NotTo(HaveOccurred())
 		defer release()
 
-		f, err := planner.GatherFacts(ctx, conn, pool.Guard())
+		f, err := facts.Gather(ctx, conn, pool.Guard())
 		Expect(errors.Is(err, planner.ErrSuperuser)).To(BeTrue(), "%v", err)
 		Expect(f.Checks).To(Equal(map[string]bool{"superuser": true}))
 		Expect(f.Databases).To(BeEmpty())
@@ -160,7 +161,7 @@ var _ = Describe("GatherFacts", func() {
 
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		_, err = planner.GatherFacts(cancelled, conn, pool.Guard())
+		_, err = facts.Gather(cancelled, conn, pool.Guard())
 		Expect(err).To(MatchError(context.Canceled))
 	})
 
@@ -171,7 +172,7 @@ var _ = Describe("GatherFacts", func() {
 		Expect(err).NotTo(HaveOccurred())
 		defer release()
 
-		_, err = planner.GatherFacts(ctx, conn, "SELECT pg_catalog.no_such_guard()")
+		_, err = facts.Gather(ctx, conn, "SELECT pg_catalog.no_such_guard()")
 		Expect(err).To(MatchError(ContainSubstring("set the transaction limits")))
 		var pgErr *pgconn.PgError
 		Expect(errors.As(err, &pgErr)).To(BeTrue(), "error: %v", err)
@@ -193,7 +194,7 @@ var _ = Describe("GatherFacts", func() {
 		long, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		start := time.Now()
-		_, err = planner.GatherFacts(long, conn, "SELECT pg_catalog.no_such_guard()")
+		_, err = facts.Gather(long, conn, "SELECT pg_catalog.no_such_guard()")
 		// The 2s rollback bound, then pgx's 2s socket deadline after its cancel request, plus a margin.
 		Expect(time.Since(start)).To(BeNumerically("<", 6*time.Second))
 		Expect(err).To(MatchError(ContainSubstring("set the transaction limits")))

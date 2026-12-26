@@ -20,17 +20,18 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 
 	"github.com/gabrosys/pgotlp/events"
-	"github.com/gabrosys/pgotlp/executor"
 	"github.com/gabrosys/pgotlp/export"
 	"github.com/gabrosys/pgotlp/internal/clock"
+	"github.com/gabrosys/pgotlp/internal/executor"
+	"github.com/gabrosys/pgotlp/internal/facts"
 	"github.com/gabrosys/pgotlp/internal/latch"
 	"github.com/gabrosys/pgotlp/internal/logctx"
+	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/internal/producer"
 	"github.com/gabrosys/pgotlp/internal/scheduler"
 	"github.com/gabrosys/pgotlp/internal/serverlog"
 	"github.com/gabrosys/pgotlp/internal/snapshot"
 	"github.com/gabrosys/pgotlp/internal/version"
-	"github.com/gabrosys/pgotlp/pg"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/safe"
@@ -53,7 +54,7 @@ const (
 )
 
 // readFacts reads the facts on a connection of the facts round; tests replace it.
-var readFacts = planner.GatherFacts
+var readFacts = facts.Gather
 
 // errWatchEnded stands for the error of a Watch that returned nil before the engine stopped.
 var errWatchEnded = errors.New("the watch ended before the engine stopped")
@@ -723,9 +724,7 @@ func shutdownExporter(ctx context.Context, exp *export.Exporter) {
 // swapPool makes a pool and an executor for s the runner and closes the old pool: it hands out no more
 // connections, and the ones in use close when their runs release them.
 func (e *engine) swapPool(ctx context.Context, s settings.Settings) {
-	pc := PostgresConfig(s)
-	pc.ReadFile = e.cfg.ReadFile
-	pool := pg.NewPool(pc, s.Postgres.MaxConnections, logctx.From(ctx), s.PlanInterval)
+	pool := pg.NewPool(pg.FromSettings(s, e.cfg.ReadFile), s.Postgres.MaxConnections, logctx.From(ctx), s.PlanInterval)
 	next := &runner{
 		spec:   newPoolSpec(s),
 		limits: s.Limits,
@@ -779,20 +778,6 @@ func (e *engine) teardown() {
 	e.setRefused(false)
 	if r := e.setRunner(nil); r != nil {
 		r.pool.Close()
-	}
-}
-
-// PostgresConfig is the connection configuration the engine builds its pool from.
-func PostgresConfig(s settings.Settings) pg.Config {
-	return pg.Config{
-		Host:           s.Postgres.Host,
-		Port:           s.Postgres.Port,
-		User:           s.Postgres.User,
-		PasswordFile:   s.Postgres.PasswordFile,
-		SSLMode:        s.Postgres.SSLMode,
-		QueryTimeout:   s.Limits.QueryTimeout,
-		LockTimeout:    s.Limits.LockTimeout,
-		ConnectTimeout: pg.DefaultConnectTimeout,
 	}
 }
 
@@ -1152,15 +1137,9 @@ func (e *engine) extraSamples() []queries.Sample {
 	return e.extra(r)
 }
 
-// FactsTimeout bounds a whole facts round: waiting for one run to free a connection, connecting, and the
-// facts queries.
-func FactsTimeout(l settings.Limits) time.Duration {
-	return pg.DefaultConnectTimeout + 2*executor.RunTimeout(l)
-}
-
 // gatherFacts reads the facts from PostgreSQL through the runner's pool. Call it on the control goroutine.
 func (e *engine) gatherFacts(ctx context.Context, s settings.Settings) (planner.Facts, error) {
-	ctx, cancel := context.WithTimeout(ctx, FactsTimeout(s.Limits))
+	ctx, cancel := context.WithTimeout(ctx, executor.FactsTimeout(s.Limits))
 	defer cancel()
 	// factsWait and earlyFactsGap already space the rounds, so they skip the pool's backoff.
 	conn, release, err := e.runner.pool.AcquireNow(ctx, s.Postgres.Database)
