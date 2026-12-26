@@ -24,7 +24,7 @@ The settings bound the engine's memory, connections, series and time; each bound
 
 ## Cost per run
 
-The queries of a batch share a connection ([engine.md](engine.md#scheduling)). On PostgreSQL 18.7 one run of a small query costs PostgreSQL 4.6 ms of CPU time with a connection of its own, and 0.6 ms with 20 runs on each connection. Each run keeps its own transaction, limits and `rolsuper` check. A database runs at most two queries at once, one in each lane, without pipelining.
+The queries of a batch share a connection ([engine.md](engine.md#scheduling)). On PostgreSQL 18.7 a new connection costs PostgreSQL about 4 ms of CPU time, and each run of a small query on it about 0.3 ms. The limits and the `rolsuper` check belong to the connection, and each run has its own transaction. A database runs at most two queries at once, one in each lane, without pipelining.
 
 ## Scale
 
