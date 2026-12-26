@@ -13,6 +13,7 @@ import (
 	"github.com/gabrosys/pgotlp/internal/executor"
 	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/planner"
+	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/selfmetrics"
 	"github.com/gabrosys/pgotlp/settings"
 )
@@ -43,7 +44,7 @@ var _ = Describe("Run", func() {
 		pool.Close()
 
 		res := executor.New(pool, limits).
-			Run(ctx, planner.Job{Query: "q", Database: "app", Fingerprint: "f"})
+			Run(ctx, planner.Job{Query: "q", Database: "app", Fingerprint: "f", Def: &queries.Definition{}})
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeSkipped))
 		Expect(res.Err).To(MatchError(pg.ErrPoolClosed))
 		Expect(res.ConnectionLost).To(BeFalse())

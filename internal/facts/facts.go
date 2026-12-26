@@ -96,22 +96,26 @@ func rollbackSavepoint(ctx context.Context, check string, sp pgx.Tx) error {
 }
 
 // Gather reads the server version, the recovery state, wal_segment_size, the live checks and the connectable
-// databases in one read-only transaction on conn, which must be connected to the default database.
-// guard (pg.Pool.Guard) runs first and sets the transaction's limits. A session role that is a superuser
-// gives planner.ErrSuperuser and Facts with only the superuser check.
-func Gather(ctx context.Context, conn *pgx.Conn, guard string) (planner.Facts, error) {
-	return gather(ctx, conn, guard, checkSettings)
+// databases in one read-only transaction on conn, a connection of a pg.Pool to the default database.
+func Gather(ctx context.Context, conn *pgx.Conn) (planner.Facts, error) {
+	return gather(ctx, conn, checkSettings)
 }
 
-func gather(ctx context.Context, conn *pgx.Conn, guard string, settings map[string]string) (planner.Facts, error) {
+// Unconnected returns the Facts of a round whose connect failed with err: only the superuser check when err is
+// planner.ErrSuperuser, else none.
+func Unconnected(err error) planner.Facts {
+	if errors.Is(err, planner.ErrSuperuser) {
+		return planner.Facts{Checks: map[string]bool{"superuser": true}}
+	}
+	return planner.Facts{}
+}
+
+func gather(ctx context.Context, conn *pgx.Conn, settings map[string]string) (planner.Facts, error) {
 	var facts planner.Facts
-	superuser, err := pg.ReadOnly(ctx, conn, guard, func(tx pgx.Tx) (err error) {
+	err := pg.ReadOnly(ctx, conn, func(tx pgx.Tx) (err error) {
 		facts, err = readFacts(ctx, tx, settings)
 		return err
 	})
-	if superuser {
-		return planner.Facts{Checks: map[string]bool{"superuser": true}}, planner.ErrSuperuser
-	}
 	if err != nil {
 		return planner.Facts{}, fmt.Errorf("facts transaction: %w", err)
 	}
@@ -143,7 +147,7 @@ func readFacts(ctx context.Context, tx pgx.Tx, settings map[string]string) (plan
 	}
 
 	checks, checksErr := readChecks(ctx, tx, settings)
-	checks["superuser"] = false
+	checks["superuser"] = false // the pool gives no connection of a superuser
 
 	rows, err := tx.Query(ctx, databasesQuery)
 	if err != nil {

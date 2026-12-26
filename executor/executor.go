@@ -79,10 +79,10 @@ func (e *Executor) facts(ctx context.Context) (planner.Facts, error) {
 	defer cancel()
 	conn, release, err := e.pool.AcquireNow(ctx, e.settings.Postgres.Database)
 	if err != nil {
-		return planner.Facts{}, fmt.Errorf("acquire a connection: %w", err)
+		return facts.Unconnected(err), fmt.Errorf("acquire a connection: %w", err)
 	}
 	defer release()
-	f, err := facts.Gather(ctx, conn, e.pool.Guard())
+	f, err := facts.Gather(ctx, conn)
 	if err != nil {
 		return f, fmt.Errorf("gather facts: %w", err)
 	}

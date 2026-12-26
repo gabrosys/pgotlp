@@ -9,8 +9,8 @@ import (
 )
 
 // GatherWith is Gather with the settings the checks read, keyed by check.
-func GatherWith(ctx context.Context, conn *pgx.Conn, guard string, settings map[string]string) (planner.Facts, error) {
-	return gather(ctx, conn, guard, settings)
+func GatherWith(ctx context.Context, conn *pgx.Conn, settings map[string]string) (planner.Facts, error) {
+	return gather(ctx, conn, settings)
 }
 
 // ParseWALSegmentSize is parseWALSegmentSize.

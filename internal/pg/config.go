@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -35,7 +36,7 @@ type Config struct {
 	PasswordFile string
 	// SSLMode is the libpq sslmode; empty means disable.
 	SSLMode string
-	// QueryTimeout is the statement_timeout GuardSQL sets; idle_in_transaction_session_timeout is twice this.
+	// QueryTimeout is the statement_timeout; idle_in_transaction_session_timeout is twice this.
 	QueryTimeout   time.Duration
 	LockTimeout    time.Duration
 	ConnectTimeout time.Duration
@@ -66,8 +67,7 @@ var (
 )
 
 // ConnConfig parses a keyword DSN that sets every key pgx would otherwise take from a PG* environment
-// variable or from $HOME, and replaces the runtime parameters with the session settings. The limits are
-// not session settings: GuardSQL sets them per transaction, so pg_settings shows the server's values.
+// variable or from $HOME, and replaces the runtime parameters with the session settings and the limits of c.
 // PGSERVICE alone still makes pgx read the service it names; the DSN overrides what that service sets.
 func ConnConfig(c Config, database string) (*pgx.ConnConfig, error) {
 	// Below a millisecond the value is written as 0, which PostgreSQL reads as "no timeout".
@@ -102,6 +102,7 @@ func ConnConfig(c Config, database string) (*pgx.ConnConfig, error) {
 		"search_path":                 "pg_catalog, public, pg_temp",
 		"standard_conforming_strings": "on",
 	}
+	maps.Copy(cc.RuntimeParams, limitParams(c))
 	cc.KerberosSrvName, cc.KerberosSpn = "", ""
 	// At a context's end the server is asked to cancel the statement; the socket deadline is the fallback.
 	cc.BuildContextWatcherHandler = func(conn *pgconn.PgConn) ctxwatch.Handler {
@@ -110,35 +111,25 @@ func ConnConfig(c Config, database string) (*pgx.ConnConfig, error) {
 	return cc, nil
 }
 
-// SuperuserSQL reads rolsuper of the session role.
-const SuperuserSQL = "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user"
-
-// GuardSQL sets the limits of c for the current transaction only: statement_timeout, lock_timeout,
-// idle_in_transaction_session_timeout (twice the query timeout), jit and max_parallel_workers_per_gather.
-// Its last column is rolsuper of the session role (SuperuserSQL).
-func GuardSQL(c Config) string {
-	set := func(name, value string) string {
-		return "pg_catalog.set_config('" + name + "', '" + value + "', true)"
+// limitParams are the startup parameters that limit every statement of a session. RESET ALL returns to them.
+func limitParams(c Config) map[string]string {
+	return map[string]string{
+		"statement_timeout":                   milliseconds(c.QueryTimeout),
+		"lock_timeout":                        milliseconds(c.LockTimeout),
+		"idle_in_transaction_session_timeout": milliseconds(2 * c.QueryTimeout),
+		"jit":                                 "off",
+		"max_parallel_workers_per_gather":     "0",
 	}
-	return "SELECT " + strings.Join([]string{
-		set("statement_timeout", milliseconds(c.QueryTimeout)),
-		set("lock_timeout", milliseconds(c.LockTimeout)),
-		set("idle_in_transaction_session_timeout", milliseconds(2*c.QueryTimeout)),
-		set("jit", "off"),
-		set("max_parallel_workers_per_gather", "0"),
-		"(" + SuperuserSQL + ")",
-	}, ", ")
 }
 
 // rollbackTimeout bounds the rollback of a transaction ReadOnly's fn left open.
 const rollbackTimeout = 2 * time.Second
 
-// ReadOnly runs fn in a read-only transaction on conn under guard (Pool.Guard), and rolls the transaction
-// back if fn leaves it open. A session role that is a superuser gives superuser true and fn does not run.
-func ReadOnly(ctx context.Context, conn *pgx.Conn, guard string, fn func(pgx.Tx) error) (superuser bool, err error) {
+// ReadOnly runs fn in a read-only transaction on conn and rolls the transaction back if fn leaves it open.
+func ReadOnly(ctx context.Context, conn *pgx.Conn, fn func(pgx.Tx) error) (err error) {
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return false, fmt.Errorf("begin transaction: %w", err)
+		return fmt.Errorf("begin transaction: %w", err)
 	}
 	defer func() {
 		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
@@ -147,38 +138,7 @@ func ReadOnly(ctx context.Context, conn *pgx.Conn, guard string, fn func(pgx.Tx)
 			err = errors.Join(err, fmt.Errorf("roll back transaction: %w", rbErr))
 		}
 	}()
-	if superuser, err = ApplyGuard(ctx, tx, guard); err != nil || superuser {
-		return superuser, err
-	}
-	return false, fn(tx)
-}
-
-// ApplyGuard runs guard (GuardSQL, Pool.Guard) in tx and reports whether the session role is a superuser.
-func ApplyGuard(ctx context.Context, tx pgx.Tx, guard string) (superuser bool, err error) {
-	rows, err := tx.Query(ctx, guard)
-	if err != nil {
-		return false, fmt.Errorf("set the transaction limits: %w", err)
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return false, fmt.Errorf("set the transaction limits: %w", err)
-		}
-		return false, errors.New("set the transaction limits: the guard returned no row")
-	}
-	values, err := rows.Values()
-	if err != nil {
-		return false, fmt.Errorf("set the transaction limits: %w", err)
-	}
-	superuser, ok := values[len(values)-1].(bool)
-	if !ok {
-		return false, errors.New("set the transaction limits: the guard's last column is not a boolean")
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return false, fmt.Errorf("set the transaction limits: %w", err)
-	}
-	return superuser, nil
+	return fn(tx)
 }
 
 // dsn builds a keyword/value connection string. Empty values are written as a quoted empty string so that

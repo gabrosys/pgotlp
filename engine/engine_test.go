@@ -462,7 +462,7 @@ var _ = Describe("Run bookkeeping", func() {
 			defer mu.Unlock()
 			lines = append(lines, args)
 		})
-		job := planner.Job{Query: "backends", Database: "app", Fingerprint: "f"}
+		job := planner.Job{Query: "backends", Database: "app", Fingerprint: "f", Def: &queries.Definition{}}
 
 		errorRuns, kept, err := engine.RunWithBrokenBookkeeping(logctx.Into(ctx, logger), job, 3)
 		Expect(err).NotTo(HaveOccurred())

@@ -44,7 +44,7 @@ func showSetting(ctx context.Context, conn *pgx.Conn, name string) string {
 	return value
 }
 
-// serverSettings are the settings the engine's sessions leave at the server's values.
+// serverSettings are the settings a connection without the limits leaves at the server's values.
 var serverSettings = []string{
 	"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout", "jit",
 	"max_parallel_workers_per_gather", "default_transaction_read_only",
@@ -248,103 +248,41 @@ var _ = Describe("Pool", func() {
 		Expect(pool.FreeSlots()).To(Equal(2))
 	})
 
-	It("leaves the server's values in the session", func(ctx SpecContext) {
-		newPool(2)
-		conn, release, err := pool.AcquireWithin(ctx, "app", 0)
-		Expect(err).NotTo(HaveOccurred())
-		defer release()
-		plain := plainConn(ctx)
-
-		for _, name := range serverSettings {
-			Expect(showSetting(ctx, conn, name)).To(Equal(showSetting(ctx, plain, name)), name)
-		}
-		Expect(showSetting(ctx, conn, "search_path")).To(Equal("pg_catalog, public, pg_temp"))
-		Expect(showSetting(ctx, conn, "application_name")).To(Equal("pgotlp"))
-		Expect(showSetting(ctx, conn, "standard_conforming_strings")).To(Equal("on"))
-
-		var user string
-		Expect(conn.QueryRow(ctx, "SELECT current_user").Scan(&user)).To(Succeed())
-		Expect(user).To(Equal("pgotlp_monitor"))
-	})
-
-	It("Guard sets the limits for one transaction", func(ctx SpecContext) {
-		newPool(2)
-		conn, release, err := pool.AcquireWithin(ctx, "app", 0)
-		Expect(err).NotTo(HaveOccurred())
-		defer release()
-		plain := plainConn(ctx)
-
-		tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-		Expect(err).NotTo(HaveOccurred())
-		_, err = tx.Exec(ctx, pool.Guard())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(showSetting(ctx, conn, "statement_timeout")).To(Equal("3s"))
-		Expect(showSetting(ctx, conn, "lock_timeout")).To(Equal("1s"))
-		Expect(showSetting(ctx, conn, "idle_in_transaction_session_timeout")).To(Equal("6s"))
-		Expect(showSetting(ctx, conn, "jit")).To(Equal("off"))
-		Expect(showSetting(ctx, conn, "max_parallel_workers_per_gather")).To(Equal("0"))
-		Expect(tx.Commit(ctx)).To(Succeed())
-
-		for _, name := range serverSettings {
-			Expect(showSetting(ctx, conn, name)).To(Equal(showSetting(ctx, plain, name)), name)
-		}
-	})
-
-	It("ApplyGuard sets the limits and reports a role that is not a superuser", func(ctx SpecContext) {
-		newPool(2)
-		conn, release, err := pool.AcquireWithin(ctx, "app", 0)
-		Expect(err).NotTo(HaveOccurred())
-		defer release()
-
-		tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-		Expect(err).NotTo(HaveOccurred())
-		superuser, err := pg.ApplyGuard(ctx, tx, pool.Guard())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(superuser).To(BeFalse())
-		Expect(showSetting(ctx, conn, "statement_timeout")).To(Equal("3s"))
-		Expect(showSetting(ctx, conn, "max_parallel_workers_per_gather")).To(Equal("0"))
-		Expect(tx.Rollback(ctx)).To(Succeed())
-	})
-
-	It("ApplyGuard reports a superuser session role", func(ctx SpecContext) {
-		const role = "pgotlp_guard_super"
-		DeferCleanup(func(ctx SpecContext) { Expect(server.Exec(ctx, "DROP ROLE IF EXISTS "+role)).To(Succeed()) })
-		Expect(server.Exec(ctx, "CREATE ROLE "+role+" LOGIN SUPERUSER PASSWORD '"+pgtest.MonitorPassword+"'")).To(Succeed())
-		cfg.User = role
-		newPool(2)
-		conn, release, err := pool.AcquireWithin(ctx, "app", 0)
-		Expect(err).NotTo(HaveOccurred())
-		defer release()
-
-		tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-		Expect(err).NotTo(HaveOccurred())
-		superuser, err := pg.ApplyGuard(ctx, tx, pool.Guard())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(superuser).To(BeTrue())
-		Expect(tx.Rollback(ctx)).To(Succeed())
-	})
-
-	It("ends a guarded statement past QueryTimeout with SQLSTATE 57014 and keeps the connection", func(ctx SpecContext) {
+	It("ends a statement past QueryTimeout with SQLSTATE 57014 and keeps the connection", func(ctx SpecContext) {
 		cfg.QueryTimeout = time.Second
 		newPool(2)
 		conn, release, err := pool.AcquireWithin(ctx, "app", 0)
 		Expect(err).NotTo(HaveOccurred())
 		defer release()
 
-		tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-		Expect(err).NotTo(HaveOccurred())
-		_, err = tx.Exec(ctx, pool.Guard())
-		Expect(err).NotTo(HaveOccurred())
-		_, err = tx.Exec(ctx, "SELECT pg_sleep(5)")
+		_, err = conn.Exec(ctx, "SELECT pg_sleep(5)")
 		var pgErr *pgconn.PgError
 		Expect(errors.As(err, &pgErr)).To(BeTrue(), "error: %v", err)
 		Expect(pgErr.Code).To(Equal("57014"))
-		Expect(tx.Rollback(ctx)).To(Succeed())
 
 		var one int
 		Expect(conn.QueryRow(ctx, "SELECT 1").Scan(&one)).To(Succeed())
 		Expect(one).To(Equal(1))
 	})
+
+	It("bounds the rollback of a read-only transaction when the server never sees it", func(ctx SpecContext) {
+		proxy, err := pgtest.StartProxy(ctx, server.Host, server.Port)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(proxy.Close)
+		cfg.Host, cfg.Port = proxy.Host, proxy.Port
+		newPool(1)
+		conn, release, err := pool.AcquireWithin(ctx, "app", 0)
+		Expect(err).NotTo(HaveOccurred())
+		defer release()
+
+		broken := errors.New("the reader broke")
+		start := time.Now()
+		err = pg.ReadOnly(ctx, conn, func(pgx.Tx) error { return broken })
+		// The 2s rollback bound, then pgx's 2s socket deadline after its cancel request, plus a margin.
+		Expect(time.Since(start)).To(BeNumerically("<", 6*time.Second))
+		Expect(err).To(MatchError(broken))
+		Expect(err).To(MatchError(ContainSubstring("roll back transaction")))
+	}, SpecTimeout(20*time.Second))
 
 	It("waits at the cap while every connection is busy", func(ctx SpecContext) {
 		newPool(2)

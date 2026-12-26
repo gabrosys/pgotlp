@@ -31,7 +31,7 @@ import (
 )
 
 // SetReadFacts makes the facts round read the facts on its connection with read until restore is called.
-func SetReadFacts(read func(context.Context, *pgx.Conn, string) (planner.Facts, error)) (restore func()) {
+func SetReadFacts(read func(context.Context, *pgx.Conn) (planner.Facts, error)) (restore func()) {
 	prev := readFacts
 	readFacts = read
 	return func() { readFacts = prev }
@@ -406,7 +406,7 @@ func RunJobWhileRefused(ctx context.Context) (connections int, err error) {
 	cur := &configuration{settings: s}
 	e.plan.current = cur
 	e.refuse(ctx, cur, map[string]bool{"superuser": true})
-	e.runJob(ctx, planner.Job{Query: "backends", Database: "app", Fingerprint: "f"}, false)
+	e.runJob(ctx, planner.Job{Query: "backends", Database: "app", Fingerprint: "f", Def: &queries.Definition{}}, false)
 	return int(accepted.Load()), e.mp.Shutdown(ctx)
 }
 

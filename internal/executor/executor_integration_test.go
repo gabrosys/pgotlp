@@ -105,6 +105,13 @@ func definedJob(sql string) planner.Job {
 	return planner.Job{Query: "probe", Database: "postgres", Def: &def}
 }
 
+// brokenRun runs a job that panics once it has its connection: its event windows are missing.
+func brokenRun(ctx context.Context, e *executor.Executor) executor.Result {
+	job := jobFor("SELECT 1")
+	job.Query = "broken"
+	return e.RunEvent(ctx, job, nil, settings.EventLimits{})
+}
+
 func withPredicate(sql string) func(*queries.Definition) {
 	return func(d *queries.Definition) { d.Predicate = sql }
 }
@@ -132,7 +139,7 @@ var _ = Describe("Executor", func() {
 
 		conn, release, err := pool.AcquireWithin(ctx, "postgres", 0)
 		Expect(err).NotTo(HaveOccurred())
-		facts, err := facts.Gather(ctx, conn, pool.Guard())
+		facts, err := facts.Gather(ctx, conn)
 		release()
 		Expect(err).NotTo(HaveOccurred())
 
@@ -205,7 +212,7 @@ var _ = Describe("Executor", func() {
 			Expect(errors.As(res.Err, &pgErr)).To(BeTrue(), "error: %v", res.Err)
 			Expect(pgErr.Code).To(Equal("25006"))
 		},
-		Entry("guarded", "SELECT 'a' AS datname, nextval('public.ro_seq') AS value", false),
+		Entry("with the limits", "SELECT 'a' AS datname, nextval('public.ro_seq') AS value", false),
 		Entry("reading pg_settings", "SELECT 'a' AS datname, nextval('public.ro_seq') AS value FROM pg_catalog.pg_settings LIMIT 1", true),
 	)
 
@@ -240,7 +247,7 @@ var _ = Describe("Executor", func() {
 		Expect(got).To(HaveKeyWithValue("transaction_read_only", 1.0))
 	})
 
-	It("ends an unguarded statement at the run deadline by a server-side cancel", func(ctx SpecContext) {
+	It("ends a statement without the limits at the run deadline by a server-side cancel", func(ctx SpecContext) {
 		l.QueryTimeout = 4 * time.Second
 		slow := newExecutor(newPool(l), l)
 		job := definedJob("SELECT pg_sleep(5) FROM pg_catalog.pg_settings LIMIT 1")
@@ -420,12 +427,12 @@ var _ = Describe("Executor", func() {
 		rec, logger := logtest.NewAt(slog.LevelInfo)
 		logCtx := logctx.Into(ctx, logger)
 
-		res := exec.Run(logCtx, planner.Job{Query: "broken", Database: "postgres"})
+		res := brokenRun(logCtx, exec)
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeError))
 		Expect(res.Err).To(MatchError(ContainSubstring("panic")))
 		Expect(rec.Lines()).To(ConsistOf(And(ContainSubstring(`stack=`), ContainSubstring("broken"))))
 
-		res = exec.Run(logCtx, planner.Job{Query: "broken", Database: "postgres"})
+		res = brokenRun(logCtx, exec)
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeError))
 		Expect(rec.Lines()).To(HaveLen(1), "a second panic at the same site logs nothing")
 	})
@@ -567,8 +574,8 @@ var _ = Describe("Executor", func() {
 				Expect(res.Samples).To(BeNil())
 				Expect(res.ConnectionLost).To(BeFalse())
 			},
-			Entry("guarded", func(*queries.Definition) {}),
-			Entry("guarded with a predicate", withPredicate("SELECT 1/0")),
+			Entry("with the limits", func(*queries.Definition) {}),
+			Entry("with a predicate", withPredicate("SELECT 1/0")),
 			Entry("reading the settings", func(d *queries.Definition) { d.ReadsSettings = true }),
 		)
 
@@ -627,7 +634,7 @@ var _ = Describe("Executor on a pool of one connection", func() {
 	})
 
 	It("gets a connection within 2 s after a panic", func(ctx SpecContext) {
-		res := exec.Run(ctx, planner.Job{Query: "broken", Database: "postgres"})
+		res := brokenRun(ctx, exec)
 		Expect(res.Err).To(MatchError(ContainSubstring("panic")))
 
 		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -724,7 +731,7 @@ var _ = Describe("Result.ConnectionLost", func() {
 	})
 
 	It("is not set for a recovered panic", func(ctx SpecContext) {
-		res := exec.Run(ctx, planner.Job{Query: "broken", Database: "postgres"})
+		res := brokenRun(ctx, exec)
 		Expect(res.Err).To(MatchError(ContainSubstring("panic")))
 		Expect(res.ConnectionLost).To(BeFalse())
 	})

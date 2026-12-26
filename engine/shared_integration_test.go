@@ -10,6 +10,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"github.com/gabrosys/pgotlp/test/pgtest"
 )
 
 const busyQueries = 40
@@ -92,6 +94,22 @@ var _ = Describe("Run with many queries on one database", func() {
 	It("shared connection lets the server drop the database without FORCE", func(ctx SpecContext) {
 		busyDatabase(ctx, "busy_drop")
 		Expect(server.Exec(ctx, "DROP DATABASE busy_drop")).To(Succeed())
+	}, SpecTimeout(time.Minute))
+
+	// The next timed facts round is an hour away, so only the check of a run's new connection can reach the refusal.
+	It("refuses a superuser under many queries within 10 s and leaves no session open", func(ctx SpecContext) {
+		f := busyDatabase(ctx, "busy_super")
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(server.Exec(ctx, "ALTER ROLE "+pgtest.MonitorUser+" NOSUPERUSER")).To(Succeed())
+		})
+		Expect(server.Exec(ctx, "ALTER ROLE "+pgtest.MonitorUser+" SUPERUSER")).To(Succeed())
+		Eventually(func(g Gomega) {
+			got, ok := last(f.srv, "pgotlp_check", map[string]string{"check": "superuser"})
+			g.Expect(ok).To(BeTrue())
+			g.Expect(got).To(Equal(1.0))
+		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+		Eventually(engineBackends).WithArguments(ctx).WithTimeout(slack).WithPolling(100 * time.Millisecond).Should(BeZero())
+		Consistently(engineBackends).WithArguments(ctx).WithTimeout(3 * queryInterval).WithPolling(100 * time.Millisecond).Should(BeZero())
 	}, SpecTimeout(time.Minute))
 
 	It("shared connection lets the server end a smart shutdown", func(ctx SpecContext) {
