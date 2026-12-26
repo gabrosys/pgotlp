@@ -14,7 +14,7 @@ The engine reads its settings through `engine.Config` ([architecture.md](archite
 | `postgres.sslMode` | `disable` | `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full` |
 | `postgres.passwordFile` | empty | A file read at every connect; empty means no password |
 | `postgres.database` | `postgres` | Required. The facts round's database and the default target database |
-| `postgres.maxConnections` | 4 | At least 1. Connections open at once, dials included |
+| `postgres.maxConnections` | 4 | At least 1. Connections open at once, dials included. With 1, a slow query holds back the others ([engine.md](engine.md#scheduling)) |
 | `metricPrefix` | empty | Starts every query metric name |
 | `planInterval` | 30s | At least 1s. The planning cycle |
 | `defaultInterval` | 30s | At least 1s. The interval of a query that no group matches |

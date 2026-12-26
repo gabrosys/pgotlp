@@ -17,8 +17,8 @@ import (
 
 	"github.com/gabrosys/pgotlp/engine"
 	"github.com/gabrosys/pgotlp/events"
-	"github.com/gabrosys/pgotlp/executor"
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/executor"
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/logtest"
 	"github.com/gabrosys/pgotlp/planner"
@@ -216,9 +216,9 @@ var _ = Describe("Event export reload", func() {
 		Eventually(h.eventLoopTimers).Should(HaveLen(4))
 		Expect(h.eventLoopTimers()[3]).To(Equal(3 * time.Second))
 
-		metrics := metricRequests(h.requests())
-		Expect(metrics).NotTo(BeEmpty())
-		for _, req := range metrics {
+		// The metric loop can have armed its timer after the last step.
+		h.advance(func() bool { return len(metricRequests(h.requests())) > 0 })
+		for _, req := range metricRequests(h.requests()) {
 			for _, rm := range req.Metrics.GetResourceMetrics() {
 				Expect(attrMap(rm.GetResource().GetAttributes())).To(Equal(map[string]string{"service.name": "mem"}))
 			}

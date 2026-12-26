@@ -23,8 +23,9 @@ import (
 
 	"github.com/gabrosys/pgotlp/engine"
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/facts"
 	"github.com/gabrosys/pgotlp/internal/logctx"
-	"github.com/gabrosys/pgotlp/pg"
+	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/settings"
@@ -731,7 +732,7 @@ func realFacts(ctx context.Context, dir string) (planner.Facts, error) {
 	if err != nil {
 		return planner.Facts{}, fmt.Errorf("connect: %w", err)
 	}
-	facts, err := planner.GatherFacts(ctx, conn, pg.GuardSQL(cfg))
+	facts, err := facts.Gather(ctx, conn, pg.GuardSQL(cfg))
 	if cerr := conn.Close(context.WithoutCancel(ctx)); cerr != nil {
 		err = errors.Join(err, fmt.Errorf("close: %w", cerr))
 	}

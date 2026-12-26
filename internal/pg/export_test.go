@@ -13,3 +13,10 @@ func (p *Pool) TakeSlot() {
 	defer p.mu.Unlock()
 	p.total++
 }
+
+// SlowWaiting returns how many callers wait because slow lanes use as many connections as they may.
+func (p *Pool) SlowWaiting() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.slowWaiting
+}

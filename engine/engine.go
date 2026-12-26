@@ -20,17 +20,18 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 
 	"github.com/gabrosys/pgotlp/events"
-	"github.com/gabrosys/pgotlp/executor"
 	"github.com/gabrosys/pgotlp/export"
 	"github.com/gabrosys/pgotlp/internal/clock"
+	"github.com/gabrosys/pgotlp/internal/executor"
+	"github.com/gabrosys/pgotlp/internal/facts"
 	"github.com/gabrosys/pgotlp/internal/latch"
 	"github.com/gabrosys/pgotlp/internal/logctx"
+	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/internal/producer"
 	"github.com/gabrosys/pgotlp/internal/scheduler"
 	"github.com/gabrosys/pgotlp/internal/serverlog"
 	"github.com/gabrosys/pgotlp/internal/snapshot"
 	"github.com/gabrosys/pgotlp/internal/version"
-	"github.com/gabrosys/pgotlp/pg"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/safe"
@@ -53,7 +54,7 @@ const (
 )
 
 // readFacts reads the facts on a connection of the facts round; tests replace it.
-var readFacts = planner.GatherFacts
+var readFacts = facts.Gather
 
 // errWatchEnded stands for the error of a Watch that returned nil before the engine stopped.
 var errWatchEnded = errors.New("the watch ended before the engine stopped")
@@ -311,7 +312,7 @@ func newEngine(ctx context.Context, o Options, gather func(context.Context, sett
 		return nil, errors.Join(err, e.mp.Shutdown(ctx))
 	}
 
-	e.sched = scheduler.New(e.newRand(), e.runJob, e.skipped)
+	e.sched = scheduler.New(e.newRand(), e.runJob, e.skipped, e.closeIdle)
 	e.plan = newReplanner(o.Config, o.ReservedPrefixes, o.Queries, e.stats, e.store, &e.errs, &e.eventErrs, e.sched.Update)
 	return e, nil
 }
@@ -723,9 +724,7 @@ func shutdownExporter(ctx context.Context, exp *export.Exporter) {
 // swapPool makes a pool and an executor for s the runner and closes the old pool: it hands out no more
 // connections, and the ones in use close when their runs release them.
 func (e *engine) swapPool(ctx context.Context, s settings.Settings) {
-	pc := PostgresConfig(s)
-	pc.ReadFile = e.cfg.ReadFile
-	pool := pg.NewPool(pc, s.Postgres.MaxConnections, logctx.From(ctx), s.PlanInterval)
+	pool := pg.NewPool(pg.FromSettings(s, e.cfg.ReadFile), s.Postgres.MaxConnections, logctx.From(ctx), s.PlanInterval)
 	next := &runner{
 		spec:   newPoolSpec(s),
 		limits: s.Limits,
@@ -782,20 +781,6 @@ func (e *engine) teardown() {
 	}
 }
 
-// PostgresConfig is the connection configuration the engine builds its pool from.
-func PostgresConfig(s settings.Settings) pg.Config {
-	return pg.Config{
-		Host:           s.Postgres.Host,
-		Port:           s.Postgres.Port,
-		User:           s.Postgres.User,
-		PasswordFile:   s.Postgres.PasswordFile,
-		SSLMode:        s.Postgres.SSLMode,
-		QueryTimeout:   s.Limits.QueryTimeout,
-		LockTimeout:    s.Limits.LockTimeout,
-		ConnectTimeout: pg.DefaultConnectTimeout,
-	}
-}
-
 // startLoop replaces the export loop with one that exports through exp; the old loop shuts its exporter down.
 func (e *engine) startLoop(ctx context.Context, res *resource.Resource, exp *export.Exporter, s settings.Exporter) {
 	stopRun(&e.loop)
@@ -829,19 +814,31 @@ func stopRun(l **loopRun) {
 	*l = nil
 }
 
-// runJob is the scheduler's RunFunc.
-func (e *engine) runJob(ctx context.Context, job planner.Job) {
+// runJob is the scheduler's RunFunc. With one connection every run counts as short, so the slow lane stays empty.
+func (e *engine) runJob(ctx context.Context, job planner.Job, slow bool) (held time.Duration, connected bool) {
 	r := e.currentRunner()
 	if r == nil {
-		return
+		return 0, false
 	}
-	if job.Event != nil {
-		if sink := e.events.Load(); sink != nil {
-			e.recordEvent(ctx, r.exec.RunEvent(ctx, job, &e.plan.windows, sink.limits), sink)
-		}
-		return
+	exec := r.exec.InLane(slow, func(d time.Duration) { held, connected = d, true })
+	if job.Event == nil {
+		e.record(ctx, exec.Run(ctx, job))
+	} else if sink := e.events.Load(); sink != nil {
+		e.recordEvent(ctx, exec.RunEvent(ctx, job, &e.plan.windows, sink.limits), sink)
 	}
-	e.record(ctx, r.exec.Run(ctx, job))
+	// A reload during the run may have changed the number of connections.
+	if r := e.currentRunner(); r != nil && r.spec.postgres.MaxConnections == 1 {
+		held = 0
+	}
+	return held, connected
+}
+
+// closeIdle is the scheduler's IdleFunc: it closes the connection the last run of the lane left. A pool swapped since
+// then has closed its own.
+func (e *engine) closeIdle(ctx context.Context, database string, slow bool) {
+	if r := e.currentRunner(); r != nil {
+		r.pool.CloseIdle(ctx, pg.Lane{Database: database, Slow: slow})
+	}
 }
 
 // record stores the result of a run that is still planned and counts it.
@@ -1144,15 +1141,9 @@ func (e *engine) extraSamples() []queries.Sample {
 	return e.extra(r)
 }
 
-// FactsTimeout bounds a whole facts round: waiting for one run to free a connection, connecting, and the
-// facts queries.
-func FactsTimeout(l settings.Limits) time.Duration {
-	return pg.DefaultConnectTimeout + 2*executor.RunTimeout(l)
-}
-
 // gatherFacts reads the facts from PostgreSQL through the runner's pool. Call it on the control goroutine.
 func (e *engine) gatherFacts(ctx context.Context, s settings.Settings) (planner.Facts, error) {
-	ctx, cancel := context.WithTimeout(ctx, FactsTimeout(s.Limits))
+	ctx, cancel := context.WithTimeout(ctx, executor.FactsTimeout(s.Limits))
 	defer cancel()
 	// factsWait and earlyFactsGap already space the rounds, so they skip the pool's backoff.
 	conn, release, err := e.runner.pool.AcquireNow(ctx, s.Postgres.Database)

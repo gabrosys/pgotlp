@@ -13,7 +13,7 @@ Files:
 - [performance.md](performance.md): what bounds memory, connections and series.
 - [testing.md](testing.md): unit and integration tests, CI and releases.
 
-File references such as `pg/pool.go` point into this repository. References into a dependency name the version they were read at.
+File references such as `internal/pg/pool.go` point into this repository. References into a dependency name the version they were read at.
 
 ## What the library is
 

@@ -17,8 +17,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 
 	"github.com/gabrosys/pgotlp/events"
-	"github.com/gabrosys/pgotlp/executor"
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/executor"
 	"github.com/gabrosys/pgotlp/internal/producer"
 	"github.com/gabrosys/pgotlp/internal/scheduler"
 	"github.com/gabrosys/pgotlp/internal/serverlog"
@@ -160,14 +160,14 @@ func RunWithBrokenBookkeeping(ctx context.Context, job planner.Job, n int) (erro
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var runs atomic.Int32
-	e.sched = scheduler.New(e.newRand(), func(c context.Context, j planner.Job) {
+	e.sched = scheduler.New(e.newRand(), func(c context.Context, j planner.Job, slow bool) (time.Duration, bool) {
 		defer func() {
 			if int(runs.Add(1)) == n {
 				cancel()
 			}
 		}()
-		e.runJob(c, j)
-	}, func(planner.Job, int) {})
+		return e.runJob(c, j, slow)
+	}, func(planner.Job, int) {}, e.closeIdle)
 	job.Interval = 10 * time.Millisecond
 	e.sched.Update(planner.Plan{Jobs: []planner.Job{job}})
 	e.sched.Run(rctx)
@@ -406,7 +406,7 @@ func RunJobWhileRefused(ctx context.Context) (connections int, err error) {
 	cur := &configuration{settings: s}
 	e.plan.current = cur
 	e.refuse(ctx, cur, map[string]bool{"superuser": true})
-	e.runJob(ctx, planner.Job{Query: "backends", Database: "app", Fingerprint: "f"})
+	e.runJob(ctx, planner.Job{Query: "backends", Database: "app", Fingerprint: "f"}, false)
 	return int(accepted.Load()), e.mp.Shutdown(ctx)
 }
 
@@ -542,7 +542,7 @@ func SkippedEventRun(ctx context.Context, job planner.Job, upper time.Time) (bef
 		release()
 		return before, after, 0, errors.Join(ctx.Err(), <-held)
 	}
-	e.runJob(ctx, job)
+	e.runJob(ctx, job, false)
 	release()
 	if err := <-held; err == nil {
 		return before, after, 0, errors.New("the held connect succeeded")

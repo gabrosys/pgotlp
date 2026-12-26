@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
+
+	"github.com/gabrosys/pgotlp/settings"
 )
 
 const (
@@ -39,6 +41,21 @@ type Config struct {
 	ConnectTimeout time.Duration
 	// ReadFile reads PasswordFile; nil means os.ReadFile.
 	ReadFile func(string) ([]byte, error)
+}
+
+// FromSettings returns the configuration s gives, whose password file read reads.
+func FromSettings(s settings.Settings, read func(string) ([]byte, error)) Config {
+	return Config{
+		Host:           s.Postgres.Host,
+		Port:           s.Postgres.Port,
+		User:           s.Postgres.User,
+		PasswordFile:   s.Postgres.PasswordFile,
+		SSLMode:        s.Postgres.SSLMode,
+		QueryTimeout:   s.Limits.QueryTimeout,
+		LockTimeout:    s.Limits.LockTimeout,
+		ConnectTimeout: DefaultConnectTimeout,
+		ReadFile:       read,
+	}
 }
 
 var (

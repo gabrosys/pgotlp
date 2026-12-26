@@ -235,4 +235,4 @@ The API reference is on [pkg.go.dev](https://pkg.go.dev/github.com/gabrosys/pgot
 
 ## License
 
-Apache-2.0. `pg/values.go` contains code from pgx under the MIT license; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+Apache-2.0. `internal/pg/values.go` contains code from pgx under the MIT license; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

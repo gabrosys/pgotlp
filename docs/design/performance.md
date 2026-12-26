@@ -4,7 +4,7 @@ The settings bound the engine's memory, connections, series and time; each bound
 
 ## Bounded by design
 
-- Connections: at most `postgres.maxConnections` open at once, dials included, and none kept idle ([engine.md](engine.md#execution)).
+- Connections: at most `postgres.maxConnections` open at once, dials included, each idle for at most 100 ms and closed after the run in which it turns 3 s old ([engine.md](engine.md#execution)).
 - Series: `limits.maxSeriesPerQuery` per run and `limits.maxSeriesTotal` for the snapshot. A run over either cap is discarded, and a failed entry keeps its share of the total until it is replaced or dropped. `Extra` samples take only the room the snapshot leaves under `maxSeriesTotal`.
 - Rows: `limits.maxRowsPerQuery`; a run over it cancels its statement on the server.
 - Labels: `limits.maxLabelsPerSeries` columns and `limits.maxLabelValueLength` bytes per value.
@@ -24,7 +24,7 @@ The settings bound the engine's memory, connections, series and time; each bound
 
 ## Cost per run
 
-Each run and each facts round opens and closes one connection. Each database has one worker, which runs its queries one at a time, without pipelined batches.
+The queries of a batch share a connection ([engine.md](engine.md#scheduling)). On PostgreSQL 18.7 one run of a small query costs PostgreSQL 4.6 ms of CPU time with a connection of its own, and 0.6 ms with 20 runs on each connection. Each run keeps its own transaction, limits and `rolsuper` check. A database runs at most two queries at once, one in each lane, without pipelining.
 
 ## Scale
 

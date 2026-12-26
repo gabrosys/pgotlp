@@ -22,8 +22,9 @@ import (
 )
 
 type runRecord struct {
-	job planner.Job
-	at  time.Time
+	job  planner.Job
+	at   time.Time
+	slow bool // the run took the slow lane
 }
 
 type skipRecord struct {
@@ -31,15 +32,25 @@ type skipRecord struct {
 	missed int
 }
 
-// harness wires a Scheduler and records every run and skip; it runs inside a bubble.
+type idleRecord struct {
+	database string
+	slow     bool
+	at       time.Time
+}
+
+// harness wires a Scheduler and records every run, skip and idle call; it runs inside a bubble. A run holds a
+// connection for as long as hook takes, unless noConnection reports that it has none.
 type harness struct {
 	s        *scheduler.Scheduler
 	hook     func(ctx context.Context, job planner.Job)
 	skipHook func()
 
-	mu    sync.Mutex // guards runs and skips
+	noConnection func(job planner.Job) bool
+
+	mu    sync.Mutex // guards runs, skips and idles
 	runs  []runRecord
 	skips []skipRecord
+	idles []idleRecord
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -48,13 +59,15 @@ type harness struct {
 func newHarness() *harness {
 	h := &harness{}
 	h.s = scheduler.New(seeded(),
-		func(ctx context.Context, job planner.Job) {
+		func(ctx context.Context, job planner.Job, slow bool) (time.Duration, bool) {
+			start := time.Now()
 			h.mu.Lock()
-			h.runs = append(h.runs, runRecord{job: job, at: time.Now()})
+			h.runs = append(h.runs, runRecord{job: job, at: start, slow: slow})
 			h.mu.Unlock()
 			if h.hook != nil {
 				h.hook(ctx, job)
 			}
+			return time.Since(start), h.noConnection == nil || !h.noConnection(job)
 		},
 		func(job planner.Job, missed int) {
 			h.mu.Lock()
@@ -63,6 +76,11 @@ func newHarness() *harness {
 			if h.skipHook != nil {
 				h.skipHook()
 			}
+		},
+		func(_ context.Context, database string, slow bool) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.idles = append(h.idles, idleRecord{database: database, slow: slow, at: time.Now()})
 		})
 	return h
 }
@@ -136,6 +154,12 @@ func (h *harness) skipList() []skipRecord {
 	return slices.Clone(h.skips)
 }
 
+func (h *harness) idleList() []idleRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.idles)
+}
+
 func later(a, b time.Time) time.Time {
 	if b.After(a) {
 		return b
@@ -200,6 +224,70 @@ var _ = Describe("Scheduler", func() {
 		}
 		Expect(metric).To(Equal(1))
 		Expect(ev).To(Equal(1))
+	})
+
+	Describe("idle callback", func() {
+		// The interval is 200 ms and the jitter below 20 ms, so the next run is due 200 to 220 ms after a run was due.
+		DescribeTable("is called right after a run unless the next one is due within 100 ms",
+			func(runTime time.Duration, called bool) {
+				inBubble(func() {
+					h.hook = func(context.Context, planner.Job) { time.Sleep(runTime) }
+					h.s.Update(plan(job("a", "q", 200*time.Millisecond)))
+					h.start()
+					h.advance(5 * time.Second)
+					// Let a run in progress end: a run starts at least 80 ms after the one before it ended.
+					h.advance(runTime)
+
+					runs, idles := h.runsOf("q"), h.idleList()
+					Expect(len(runs)).To(BeNumerically(">", 15))
+					if !called {
+						Expect(idles).To(BeEmpty())
+						return
+					}
+					for i, idle := range idles {
+						Expect(idle).To(Equal(idleRecord{database: "a", at: runs[i].Add(runTime)}), "run %d", i)
+					}
+					Expect(len(idles)).To(BeNumerically(">=", len(runs)-1))
+				})
+			},
+			Entry("due in 200 to 220 ms", time.Duration(0), true),
+			Entry("due in 101 to 121 ms", 99*time.Millisecond, true),
+			Entry("due in 80 to 100 ms", 120*time.Millisecond, false),
+		)
+
+		It("is called for the database whose next run is far, and not for the other one", func() {
+			h.s.Update(plan(job("far", "q", 10*time.Second), job("near", "q", 50*time.Millisecond)))
+			h.start()
+			h.advance(25 * time.Second)
+
+			Expect(h.idleList()).NotTo(BeEmpty())
+			for _, idle := range h.idleList() {
+				Expect(idle.database).To(Equal("far"))
+			}
+		})
+
+		It("is called once when the last job of a database leaves the plan, and when the scheduler stops", func() {
+			h.s.Update(plan(job("a", "q", 50*time.Millisecond), job("b", "q", 50*time.Millisecond)))
+			h.start()
+			h.advance(time.Second)
+			Expect(h.idleList()).To(BeEmpty())
+
+			h.s.Update(plan(job("b", "q", 50*time.Millisecond)))
+			h.settle()
+			Expect(h.idleList()).To(Equal([]idleRecord{{database: "a", at: time.Now()}}))
+
+			h.stop()
+			Expect(h.idleList()).To(HaveLen(2))
+			Expect(h.idleList()[1].database).To(Equal("b"))
+		})
+
+		It("is not called while no run has started", func() {
+			h.s.Update(plan(job("a", "q", 10*time.Second)))
+			h.start()
+			h.s.Update(plan())
+			h.settle()
+			Expect(h.idleList()).To(BeEmpty())
+		})
 	})
 
 	It("starts every job within its initial delay", func() {
@@ -439,21 +527,17 @@ var _ = Describe("Scheduler", func() {
 		Expect(h.runsOf("qb")).To(HaveLen(2))
 	})
 
-	It("runs the overdue jobs of a database earliest due first", func() {
-		const n = 5
-		interval := 10 * time.Second
+	It("runs the overdue jobs of a database in the order in which their following runs are due", func() {
+		intervals := map[string]time.Duration{"q1": 60, "q2": 11, "q3": 45, "q4": 25, "q5": 90}
 		var jobs []planner.Job
-		for i := range n {
-			jobs = append(jobs, job("a", "q"+string(rune('1'+i)), interval))
-		}
-		// Update draws one initial delay per job, in plan order, from the seeded source.
+		// Update draws one initial delay per interval, in plan order, from the seeded source.
 		rnd := seeded()
-		due := map[string]time.Duration{}
-		for _, j := range jobs {
-			due[j.Query] = time.Duration(rnd.Int64N(int64(interval)))
+		following := map[string]time.Duration{}
+		for _, query := range slices.Sorted(maps.Keys(intervals)) {
+			interval := intervals[query] * time.Second
+			jobs = append(jobs, job("a", query, interval))
+			following[query] = time.Duration(rnd.Int64N(int64(scheduler.MaxInitialDelay))) + interval
 		}
-		want := slices.SortedFunc(maps.Keys(due), func(a, b string) int { return cmp.Compare(due[a], due[b]) })
-		Expect(want).NotTo(Equal([]string{"q1", "q2", "q3", "q4", "q5"}), "the oracle must differ from plan order")
 
 		gate := make(chan struct{})
 		var once sync.Once
@@ -464,14 +548,18 @@ var _ = Describe("Scheduler", func() {
 		h.start()
 		h.settle()
 		h.advance(11 * time.Second)
-		Eventually(h.runCount).Should(Equal(1))
+		Expect(h.runCount()).To(Equal(1))
 		close(gate)
-		Eventually(h.runCount).Should(Equal(n))
+		h.settle()
 
 		h.mu.Lock()
 		defer h.mu.Unlock()
+		Expect(h.runs).To(HaveLen(len(jobs)))
+		// The first run was the only one due when it started.
+		delete(following, h.runs[0].job.Query)
+		want := slices.SortedFunc(maps.Keys(following), func(a, b string) int { return cmp.Compare(following[a], following[b]) })
 		var got []string
-		for _, r := range h.runs[:n] {
+		for _, r := range h.runs[1:] {
 			got = append(got, r.job.Query)
 		}
 		Expect(got).To(Equal(want))

@@ -25,17 +25,16 @@ import (
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 
 	"github.com/gabrosys/pgotlp/engine"
-	"github.com/gabrosys/pgotlp/executor"
 	"github.com/gabrosys/pgotlp/export"
 	"github.com/gabrosys/pgotlp/internal/clock"
+	"github.com/gabrosys/pgotlp/internal/executor"
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/logtest"
+	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/internal/version"
-	"github.com/gabrosys/pgotlp/pg"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/selfmetrics"
-	"github.com/gabrosys/pgotlp/settings"
 	testfixture "github.com/gabrosys/pgotlp/test/fixture"
 	"github.com/gabrosys/pgotlp/test/otlptest"
 )
@@ -308,7 +307,10 @@ var _ = Describe("Facts rounds", func() {
 	})
 
 	It("keep earlyFactsGap after a round when runs that lose their connection ask for one", func() {
-		h := run(func(url string) *memConfig { return newMemConfig(httpSettings(url), manyFiles()) }, primary)
+		// The planning cycle is 30 s, the queries run every second.
+		h := run(func(url string) *memConfig {
+			return newMemConfig(strings.Replace(httpSettings(url), "defaultInterval: 30s\n", "defaultInterval: 1s\n", 1), manyFiles())
+		}, primary)
 		h.advance(func() bool { return len(h.roundTimes()) >= 5 })
 		rounds := h.roundTimes()
 		Expect(rounds[len(rounds)-1].Sub(rounds[0])).To(BeNumerically("<", 30*time.Second), "rounds came early, not on the timer")
@@ -492,23 +494,6 @@ var _ = DescribeTable("The wait before the next facts round",
 	Entry("after very many", 1000, 30*time.Second),
 )
 
-var _ = Describe("PostgresConfig", func() {
-	It("maps the connection settings and the timeouts", func() {
-		s := settings.Settings{
-			Postgres: settings.Postgres{Host: "/run", Port: 5433, User: "u", PasswordFile: "/pw"},
-			Limits:   settings.Limits{QueryTimeout: 3 * time.Second, LockTimeout: time.Second},
-		}
-		c := engine.PostgresConfig(s)
-		Expect(c.Host).To(Equal("/run"))
-		Expect(c.Port).To(Equal(uint16(5433)))
-		Expect(c.User).To(Equal("u"))
-		Expect(c.PasswordFile).To(Equal("/pw"))
-		Expect(c.QueryTimeout).To(Equal(3 * time.Second))
-		Expect(c.LockTimeout).To(Equal(time.Second))
-		Expect(c.ConnectTimeout).To(Equal(5 * time.Second))
-	})
-})
-
 // manyFiles is httpFiles with eight jobs on memPrimary: alpha and beta, wide on every database, and four more.
 func manyFiles() map[string]string {
 	files := httpFiles()
@@ -519,14 +504,6 @@ func manyFiles() map[string]string {
 	files["/mem/queries.yaml"] = q
 	return files
 }
-
-var _ = DescribeTable("FactsTimeout",
-	func(query time.Duration, want time.Duration) {
-		Expect(engine.FactsTimeout(settings.Limits{QueryTimeout: query})).To(Equal(want))
-	},
-	Entry("10 s query timeout", 10*time.Second, 29*time.Second),
-	Entry("100 ms query timeout", 100*time.Millisecond, 9200*time.Millisecond),
-)
 
 // pgFacts is a PostgreSQL 18.0.7 primary with 16 MiB WAL segments.
 var pgFacts = planner.Facts{Version: *semver.MustParse("18.0.7"), Databases: memPrimary.Databases, WALSegmentSize: 16777216}
