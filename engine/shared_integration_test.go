@@ -4,6 +4,7 @@ package engine_test
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,20 +18,27 @@ const busyQueries = 40
 // each of them has run.
 func busyDatabase(ctx SpecContext, database string) *fixture {
 	GinkgoHelper()
+	return runQueriesOn(ctx, database, busyQueries, queryInterval)
+}
+
+// runQueriesOn creates database and an engine that runs only n queries of interval on it, and returns once each has run.
+func runQueriesOn(ctx SpecContext, database string, n int, interval time.Duration) *fixture {
+	GinkgoHelper()
 	Expect(server.Exec(ctx, "CREATE DATABASE "+database)).To(Succeed())
 	DeferCleanup(func(ctx SpecContext) {
 		Expect(server.Exec(ctx, "DROP DATABASE IF EXISTS "+database+" WITH (FORCE)")).To(Succeed())
 	})
 	var b strings.Builder
-	for i := range busyQueries {
-		fmt.Fprintf(&b, "busy_%d:\n  target_databases: [%s]\n  query: SELECT %d AS value\n  metrics:\n    - value: {usage: GAUGE}\n", i, database, i)
+	for i := range n {
+		fmt.Fprintf(&b, "busy_%d:\n  target_databases: [%s]\n  cache_seconds: %d\n  query: SELECT %d AS value\n  metrics:\n    - value: {usage: GAUGE}\n", i, database, int(interval.Seconds()), i)
 	}
 	f := newFixture(time.Hour)
 	writeFile(f.config, f.valid)
 	writeFile(f.extra, b.String())
+	writeFile(filepath.Join(filepath.Dir(f.config), "default-queries.yaml"), "") // one of them runs on every database
 	f.run()
 	Eventually(func(g Gomega) {
-		for i := range busyQueries {
+		for i := range n {
 			_, ok := last(f.srv, "pgotlp_query_runs_total", busyRuns(i))
 			g.Expect(ok).To(BeTrue(), "busy_%d", i)
 		}
@@ -44,22 +52,37 @@ func busyRuns(i int) map[string]string {
 }
 
 var _ = Describe("Run with many queries on one database", func() {
+	// count returns the ok runs of the n queries on database and the sessions opened there.
+	count := func(ctx SpecContext, f *fixture, database string, n int) (runs, opened float64) {
+		GinkgoHelper()
+		for i := range n {
+			v, _ := last(f.srv, "pgotlp_query_runs_total", busyRuns(i))
+			runs += v
+		}
+		conn, err := server.PlainConn(ctx, "postgres")
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(conn.Close(ctx)).To(Succeed()) }()
+		Expect(conn.QueryRow(ctx, "SELECT sessions FROM pg_stat_database WHERE datname = $1", database).Scan(&opened)).To(Succeed())
+		return runs, opened
+	}
+
+	It("batch in one session: opens at most 2 sessions a round for 20 queries of 4 s", func(ctx SpecContext) {
+		const n, interval = 20, 4 * time.Second
+		f := runQueriesOn(ctx, "batch", n, interval)
+		runs, opened := count(ctx, f, "batch", n)
+		time.Sleep(4 * interval)
+		laterRuns, laterOpened := count(ctx, f, "batch", n)
+		GinkgoWriter.Printf("%v runs in %v sessions\n", laterRuns-runs, laterOpened-opened)
+		Expect(laterRuns - runs).To(BeNumerically(">=", 3*n))
+		// 16 s hold at most 4 rounds.
+		Expect(laterOpened - opened).To(BeNumerically("<=", 2*4))
+	}, SpecTimeout(time.Minute))
+
 	It("shared connection under many queries: makes at least 150 runs in at most 30 sessions in 5 s", func(ctx SpecContext) {
 		f := busyDatabase(ctx, "busy")
-		count := func() (runs, opened float64) {
-			for i := range busyQueries {
-				v, _ := last(f.srv, "pgotlp_query_runs_total", busyRuns(i))
-				runs += v
-			}
-			conn, err := server.PlainConn(ctx, "postgres")
-			Expect(err).NotTo(HaveOccurred())
-			defer func() { Expect(conn.Close(ctx)).To(Succeed()) }()
-			Expect(conn.QueryRow(ctx, "SELECT sessions FROM pg_stat_database WHERE datname = 'busy'").Scan(&opened)).To(Succeed())
-			return runs, opened
-		}
-		runs, opened := count()
+		runs, opened := count(ctx, f, "busy", busyQueries)
 		time.Sleep(5 * time.Second)
-		laterRuns, laterOpened := count()
+		laterRuns, laterOpened := count(ctx, f, "busy", busyQueries)
 		GinkgoWriter.Printf("%v runs in %v sessions\n", laterRuns-runs, laterOpened-opened)
 		Expect(laterRuns - runs).To(BeNumerically(">=", 150))
 		Expect(laterOpened - opened).To(BeNumerically("<=", 30))

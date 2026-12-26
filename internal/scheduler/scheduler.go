@@ -39,9 +39,34 @@ type jobKey struct {
 
 func keyOf(j planner.Job) jobKey { return jobKey{j.Query, j.Event != nil} }
 
+// batch is the jobs of one database and interval that entered the plan together; they are due together.
+type batch struct {
+	due time.Time // of the newest round
+}
+
 type entry struct {
-	job planner.Job
-	due time.Time
+	job   planner.Job
+	batch *batch
+	round time.Time // the due time of the batch's round the next run belongs to
+	due   time.Time // round, or one interval after the last start when that is later
+}
+
+// before reports whether e runs before o: a due entry first, of two due ones the one whose following run is due
+// first, of two others the one due first; ties by query name, then the metric query.
+func (e *entry) before(o *entry, now time.Time) bool {
+	a, b := e.due, o.due
+	if due := !a.After(now); due != !b.After(now) {
+		return due
+	} else if due {
+		a, b = a.Add(e.job.Interval), b.Add(o.job.Interval)
+	}
+	if !a.Equal(b) {
+		return a.Before(b)
+	}
+	if e.job.Query != o.job.Query {
+		return e.job.Query < o.job.Query
+	}
+	return e.job.Event == nil && o.job.Event != nil
 }
 
 type worker struct {
@@ -78,7 +103,8 @@ func New(rnd *rand.Rand, run RunFunc, skip SkipFunc, idle IdleFunc) *Scheduler {
 	}
 }
 
-// Update swaps the plan. A job with the same Query, Database, Interval and Fingerprint keeps its next due time.
+// Update swaps the plan. A job with the same Query, Database, Interval and Fingerprint keeps its batch and next due
+// time; the other jobs of one Database and Interval form a new batch.
 // Jobs with a non-positive Interval are ignored.
 func (s *Scheduler) Update(p planner.Plan) {
 	s.mu.Lock()
@@ -87,6 +113,11 @@ func (s *Scheduler) Update(p planner.Plan) {
 	now := clock.Now()
 	next := map[string]map[jobKey]*entry{}
 	touched := map[string]struct{}{}
+	type batchKey struct {
+		database string
+		interval time.Duration
+	}
+	batches := map[batchKey]*batch{}
 	for _, j := range p.Jobs {
 		if j.Interval <= 0 {
 			continue
@@ -100,7 +131,13 @@ func (s *Scheduler) Update(p planner.Plan) {
 			next[j.Database][k] = old
 			continue
 		}
-		next[j.Database][k] = &entry{job: j, due: now.Add(s.randDuration(min(j.Interval, MaxInitialDelay)))}
+		bk := batchKey{j.Database, j.Interval}
+		b := batches[bk]
+		if b == nil {
+			b = &batch{due: now.Add(s.randDuration(min(j.Interval, MaxInitialDelay)))}
+			batches[bk] = b
+		}
+		next[j.Database][k] = &entry{job: j, batch: b, round: b.due, due: b.due}
 		touched[j.Database] = struct{}{}
 	}
 	for db, jobs := range s.jobs {
@@ -163,11 +200,11 @@ func (s *Scheduler) spawn(db string) {
 	go s.work(s.ctx, db, w)
 }
 
-// earliest returns the entry of db that is due first, ties broken by query name. Call with mu held.
-func (s *Scheduler) earliest(db string) *entry {
+// next returns the entry of db to run now, or the one to wait for when none is due. Call with mu held.
+func (s *Scheduler) next(db string, now time.Time) *entry {
 	var best *entry
 	for _, e := range s.jobs[db] {
-		if best == nil || e.due.Before(best.due) || (e.due.Equal(best.due) && e.job.Query < best.job.Query) {
+		if best == nil || e.before(best, now) {
 			best = e
 		}
 	}
@@ -195,13 +232,14 @@ func (s *Scheduler) work(ctx context.Context, db string, w *worker) {
 		case <-w.wake:
 		default:
 		}
-		e := s.earliest(db)
+		now := clock.Now()
+		e := s.next(db, now)
 		if e == nil {
 			delete(s.workers, db)
 			s.mu.Unlock()
 			return
 		}
-		if now := clock.Now(); e.due.After(now) {
+		if e.due.After(now) {
 			if ran && e.due.Sub(now) > maxIdle {
 				s.mu.Unlock()
 				idle()
@@ -223,7 +261,7 @@ func (s *Scheduler) work(ctx context.Context, db string, w *worker) {
 			s.mu.Unlock()
 			continue
 		}
-		j, due := e.job, e.due
+		j := e.job
 		s.mu.Unlock()
 
 		start := clock.Now()
@@ -234,7 +272,7 @@ func (s *Scheduler) work(ctx context.Context, db string, w *worker) {
 			s.exit(db)
 			return
 		}
-		if missed := s.reschedule(e, due, start, end); missed > 0 {
+		if missed := s.reschedule(e, start, end); missed > 0 {
 			safe.Call(logger, "skip of "+j.Query+" on "+j.Database, func() { s.skip(j, missed) })
 		}
 	}
@@ -246,27 +284,36 @@ func (s *Scheduler) exit(db string) {
 	delete(s.workers, db)
 }
 
-// reschedule sets the next due time of e after a run that was due at due, started at start and ended at end:
-// the later of the next grid slot and one interval after start, moved past end.
-// It returns the number of runs that were missed, and does nothing if e left the plan.
-func (s *Scheduler) reschedule(e *entry, due, start, end time.Time) int {
+// reschedule sets the next due time of e after a run that started at start and ended at end: the next round of its
+// batch or one interval after start, whichever is later, moved past end. The first entry of a batch to get there sets
+// the due time of that round. It returns the number of runs that were missed, and does nothing if e left the plan.
+func (s *Scheduler) reschedule(e *entry, start, end time.Time) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.jobs[e.job.Database][keyOf(e.job)] != e {
 		return 0
 	}
-	interval := e.job.Interval
-	next := due.Add(interval + s.randDuration(min(interval/10, MaxJitter)))
-	if floor := start.Add(interval); floor.After(next) {
-		next = floor
+	b, interval := e.batch, e.job.Interval
+	floor := start.Add(interval)
+	if !b.due.After(e.round) {
+		b.due = later(e.round.Add(interval+s.randDuration(min(interval/10, MaxJitter))), floor)
 	}
+	next := later(b.due, floor)
 	missed := 0
 	if !next.After(end) {
 		missed = int(end.Sub(next)/interval) + 1
 		next = next.Add(time.Duration(missed) * interval)
+		b.due = next
 	}
-	e.due = next
+	e.round, e.due = b.due, next
 	return missed
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // randDuration returns a uniform duration in [0, n). Call with mu held.

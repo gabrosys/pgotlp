@@ -10,8 +10,8 @@ import (
 	"github.com/gabrosys/pgotlp/planner"
 )
 
-// BenchmarkEarliest finds the next job of one database among 200 databases of 50 queries each.
-func BenchmarkEarliest(b *testing.B) {
+// BenchmarkNext finds the next job of one database among 200 databases of 50 queries each.
+func BenchmarkNext(b *testing.B) {
 	var p planner.Plan
 	for d := range 200 {
 		for q := range 50 {
@@ -20,9 +20,10 @@ func BenchmarkEarliest(b *testing.B) {
 	}
 	s := New(rand.New(rand.NewPCG(1, 2)), func(context.Context, planner.Job) {}, func(planner.Job, int) {}, func(context.Context, string) {}) //nolint:gosec // seeded jitter for the benchmark
 	s.Update(p)
+	now := time.Now()
 	for b.Loop() {
 		s.mu.Lock()
-		s.earliest("db0")
+		s.next("db0", now)
 		s.mu.Unlock()
 	}
 }

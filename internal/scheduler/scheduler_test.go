@@ -520,21 +520,17 @@ var _ = Describe("Scheduler", func() {
 		Expect(h.runsOf("qb")).To(HaveLen(2))
 	})
 
-	It("runs the overdue jobs of a database earliest due first", func() {
-		const n = 5
-		interval := 10 * time.Second
+	It("runs the overdue jobs of a database in the order in which their following runs are due", func() {
+		intervals := map[string]time.Duration{"q1": 60, "q2": 11, "q3": 45, "q4": 25, "q5": 90}
 		var jobs []planner.Job
-		for i := range n {
-			jobs = append(jobs, job("a", "q"+string(rune('1'+i)), interval))
-		}
-		// Update draws one initial delay per job, in plan order, from the seeded source.
+		// Update draws one initial delay per interval, in plan order, from the seeded source.
 		rnd := seeded()
-		due := map[string]time.Duration{}
-		for _, j := range jobs {
-			due[j.Query] = time.Duration(rnd.Int64N(int64(interval)))
+		following := map[string]time.Duration{}
+		for _, query := range slices.Sorted(maps.Keys(intervals)) {
+			interval := intervals[query] * time.Second
+			jobs = append(jobs, job("a", query, interval))
+			following[query] = time.Duration(rnd.Int64N(int64(scheduler.MaxInitialDelay))) + interval
 		}
-		want := slices.SortedFunc(maps.Keys(due), func(a, b string) int { return cmp.Compare(due[a], due[b]) })
-		Expect(want).NotTo(Equal([]string{"q1", "q2", "q3", "q4", "q5"}), "the oracle must differ from plan order")
 
 		gate := make(chan struct{})
 		var once sync.Once
@@ -545,14 +541,18 @@ var _ = Describe("Scheduler", func() {
 		h.start()
 		h.settle()
 		h.advance(11 * time.Second)
-		Eventually(h.runCount).Should(Equal(1))
+		Expect(h.runCount()).To(Equal(1))
 		close(gate)
-		Eventually(h.runCount).Should(Equal(n))
+		h.settle()
 
 		h.mu.Lock()
 		defer h.mu.Unlock()
+		Expect(h.runs).To(HaveLen(len(jobs)))
+		// The first run was the only one due when it started.
+		delete(following, h.runs[0].job.Query)
+		want := slices.SortedFunc(maps.Keys(following), func(a, b string) int { return cmp.Compare(following[a], following[b]) })
 		var got []string
-		for _, r := range h.runs[:n] {
+		for _, r := range h.runs[1:] {
 			got = append(got, r.job.Query)
 		}
 		Expect(got).To(Equal(want))

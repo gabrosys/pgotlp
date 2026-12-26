@@ -308,7 +308,10 @@ var _ = Describe("Facts rounds", func() {
 	})
 
 	It("keep earlyFactsGap after a round when runs that lose their connection ask for one", func() {
-		h := run(func(url string) *memConfig { return newMemConfig(httpSettings(url), manyFiles()) }, primary)
+		// The planning cycle is 30 s, the queries run every second.
+		h := run(func(url string) *memConfig {
+			return newMemConfig(strings.Replace(httpSettings(url), "defaultInterval: 30s\n", "defaultInterval: 1s\n", 1), manyFiles())
+		}, primary)
 		h.advance(func() bool { return len(h.roundTimes()) >= 5 })
 		rounds := h.roundTimes()
 		Expect(rounds[len(rounds)-1].Sub(rounds[0])).To(BeNumerically("<", 30*time.Second), "rounds came early, not on the timer")
