@@ -21,7 +21,7 @@ func BenchmarkProduce(b *testing.B) {
 			Labels: []queries.Label{{Key: "relname", Value: "table_" + strconv.Itoa(i)}},
 		}
 	}
-	if err := store.Put(snapshot.Key{Query: "pg_x", Database: "app"}, "fp", samples, time.Unix(0, 0)); err != nil {
+	if err := store.Put(snapshot.Key{Query: "pg_x", Database: "app"}, "fp", samples, time.Unix(0, 0), time.Time{}); err != nil {
 		b.Fatal(err)
 	}
 	prod := producer.New(store, nil, nil)

@@ -822,7 +822,7 @@ func (e *engine) runJob(ctx context.Context, job planner.Job, slow bool) (held t
 	}
 	exec := r.exec.InLane(slow, func(d time.Duration) { held, connected = d, true })
 	if job.Event == nil {
-		e.record(ctx, exec.Run(ctx, job))
+		e.record(ctx, exec.Run(ctx, job), executor.RunTimeout(r.limits))
 	} else if sink := e.events.Load(); sink != nil {
 		e.recordEvent(ctx, exec.RunEvent(ctx, job, &e.plan.windows, sink.limits), sink)
 	}
@@ -841,8 +841,12 @@ func (e *engine) closeIdle(ctx context.Context, database string, slow bool) {
 	}
 }
 
-// record stores the result of a run that is still planned and counts it.
-func (e *engine) record(ctx context.Context, res executor.Result) {
+// staleIntervals is how many intervals of its query, besides one run deadline and the delay of a first run, a result is
+// exported.
+const staleIntervals = 3
+
+// record stores the result of a run that is still planned and counts it. deadline is the longest a run may take.
+func (e *engine) record(ctx context.Context, res executor.Result, deadline time.Duration) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -859,7 +863,11 @@ func (e *engine) record(ctx context.Context, res executor.Result) {
 		outcome := res.Outcome
 		switch outcome {
 		case selfmetrics.OutcomeOK:
-			err := e.store.Put(key, job.Fingerprint, res.Samples, res.Started)
+			expires := res.Started.Add(res.Duration + deadline + scheduler.MaxInitialDelay)
+			for range staleIntervals { // one at a time: the product can overflow a Duration
+				expires = expires.Add(job.Interval)
+			}
+			err := e.store.Put(key, job.Fingerprint, res.Samples, res.Started, expires)
 			switch {
 			case err == nil:
 				e.errs.Succeeded(logger, job.Query, job.Database)
@@ -897,10 +905,15 @@ func (e *engine) record(ctx context.Context, res executor.Result) {
 			e.requestFacts()
 		}
 		e.stats.QueryRun(job.Query, job.Database, outcome, res.Duration, res.Started)
-		e.seriesMu.Lock()
-		e.stats.Series(e.store.Series())
-		e.seriesMu.Unlock()
+		e.countSeries()
 	})
+}
+
+// countSeries sets pgotlp_series to the series the snapshot exports now.
+func (e *engine) countSeries() {
+	e.seriesMu.Lock()
+	defer e.seriesMu.Unlock()
+	e.stats.Series(e.store.Series())
 }
 
 // recordEvent counts the result of an event run that is still planned on the window it began on, moves
@@ -1088,6 +1101,7 @@ func (e *engine) recordRound(o RoundOutcome, err error, d time.Duration, f plann
 	// Extra gets its own copy of what the planner keeps.
 	f.Databases, f.SkippedDatabases, f.Checks = slices.Clone(f.Databases), slices.Clone(f.SkippedDatabases), maps.Clone(f.Checks)
 	e.round.Store(&Round{Outcome: o, Err: err, Duration: d, Facts: f, Rounds: e.rounds, Failures: e.roundFailures})
+	e.countSeries() // a result expires without a run
 }
 
 // refuse handles a facts round that found a superuser session role: the checks (the superuser one) are

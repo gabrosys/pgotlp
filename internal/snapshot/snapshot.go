@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gabrosys/pgotlp/internal/clock"
 	"github.com/gabrosys/pgotlp/queries"
 )
 
@@ -44,9 +45,18 @@ type seriesState struct {
 type entry struct {
 	fingerprint string
 	observed    time.Time
-	points      []Point // nil after Fail
-	size        int     // the series of the last Put; the cap counts it, also after Fail
+	expires     time.Time // from then on the points are not exported; zero means never
+	points      []Point   // nil after Fail
+	size        int       // the series of the last Put; the cap counts it, also after Fail
 	state       map[string]seriesState
+}
+
+// live returns the points of e, or none once it has expired at now.
+func (e *entry) live(now time.Time) []Point {
+	if !e.expires.IsZero() && !now.Before(e.expires) {
+		return nil
+	}
+	return e.points
 }
 
 // Store is safe for concurrent use.
@@ -81,21 +91,23 @@ func (s *Store) Room() (int, bool) {
 	return max(0, s.maxSeriesTotal-s.series), true
 }
 
-// Series returns the number of series exported: those of the entries that have not failed since their last Put.
+// Series returns the number of series exported: those of the entries that have neither failed since their last Put
+// nor expired.
 func (s *Store) Series() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	n := 0
+	n, now := 0, clock.Now()
 	for _, e := range s.entries {
-		n += len(e.points)
+		n += len(e.live(now))
 	}
 
 	return n
 }
 
-// Put replaces the entry atomically, or returns ErrTotalCap and leaves it as it was.
-func (s *Store) Put(k Key, fingerprint string, samples []queries.Sample, observed time.Time) error {
+// Put replaces the entry atomically, or returns ErrTotalCap and leaves it as it was. From expires on, unless it is zero,
+// the series are not exported, as after Fail.
+func (s *Store) Put(k Key, fingerprint string, samples []queries.Sample, observed, expires time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -111,6 +123,7 @@ func (s *Store) Put(k Key, fingerprint string, samples []queries.Sample, observe
 	e := &entry{
 		fingerprint: fingerprint,
 		observed:    observed,
+		expires:     expires,
 		points:      make([]Point, 0, len(samples)),
 		size:        len(samples),
 		state:       make(map[string]seriesState, len(samples)),
@@ -192,7 +205,7 @@ func (s *Store) Retain(keep func(k Key, fingerprint string) bool) {
 	}
 }
 
-// Points returns every series, sorted by Metric then labels; across entries, the first
+// Points returns every series that hasn't expired, sorted by Metric then labels; across entries, the first
 // by (Query, Database) keeps a duplicate series and the others are counted. The points share
 // the store's memory: read only.
 func (s *Store) Points() (points []Point, duplicates map[Key]int) {
@@ -208,14 +221,14 @@ func (s *Store) Points() (points []Point, duplicates map[Key]int) {
 	})
 
 	duplicates = make(map[Key]int)
-	exported := 0
+	exported, now := 0, clock.Now()
 	for _, e := range s.entries {
-		exported += len(e.points)
+		exported += len(e.live(now))
 	}
 	seen := make(map[string]struct{}, exported)
 	points = make([]Point, 0, exported)
 	for _, k := range keys {
-		for _, p := range s.entries[k].points {
+		for _, p := range s.entries[k].live(now) {
 			if _, dup := seen[p.ID]; dup {
 				duplicates[k]++
 
