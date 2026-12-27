@@ -40,13 +40,15 @@ type Config struct {
 	QueryTimeout   time.Duration
 	LockTimeout    time.Duration
 	ConnectTimeout time.Duration
+	// WatchDatabase is where the watch of kept connections connects; empty closes the connections after their runs.
+	WatchDatabase string
 	// ReadFile reads PasswordFile; nil means os.ReadFile.
 	ReadFile func(string) ([]byte, error)
 }
 
 // FromSettings returns the configuration s gives, whose password file read reads.
 func FromSettings(s settings.Settings, read func(string) ([]byte, error)) Config {
-	return Config{
+	c := Config{
 		Host:           s.Postgres.Host,
 		Port:           s.Postgres.Port,
 		User:           s.Postgres.User,
@@ -57,6 +59,10 @@ func FromSettings(s settings.Settings, read func(string) ([]byte, error)) Config
 		ConnectTimeout: DefaultConnectTimeout,
 		ReadFile:       read,
 	}
+	if s.Postgres.KeepConnections {
+		c.WatchDatabase = s.Postgres.Database
+	}
+	return c
 }
 
 var (

@@ -112,13 +112,14 @@ var _ = Describe("Parse of a settings file", func() {
 
 		Expect(s).To(Equal(settings.Settings{
 			Postgres: settings.Postgres{
-				Host:           "db.internal",
-				Port:           6432,
-				User:           "metrics",
-				SSLMode:        "require",
-				PasswordFile:   filepath.Join(dir, "secrets/pg-password"),
-				Database:       "app",
-				MaxConnections: 8,
+				Host:            "db.internal",
+				Port:            6432,
+				User:            "metrics",
+				SSLMode:         "require",
+				PasswordFile:    filepath.Join(dir, "secrets/pg-password"),
+				Database:        "app",
+				MaxConnections:  8,
+				KeepConnections: true,
 			},
 			PlanInterval:    time.Minute,
 			DefaultInterval: 45 * time.Second,
@@ -274,6 +275,9 @@ var _ = Describe("Validate", func() {
 		Entry("exclude metric pattern", func(s *settings.Settings) { s.Exclude.Metrics = []string{"[x"} }, "exclude.metrics[0]"),
 		Entry("exclude database pattern", func(s *settings.Settings) { s.Exclude.Databases = []string{"[x"} }, "exclude.databases[0]"),
 		Entry("maxConnections", func(s *settings.Settings) { s.Postgres.MaxConnections = 0 }, "postgres.maxConnections"),
+		Entry("keepConnections with 2 connections", func(s *settings.Settings) {
+			s.Postgres.KeepConnections, s.Postgres.MaxConnections = true, 2
+		}, "postgres.keepConnections: needs postgres.maxConnections of at least 3, got 2"),
 		Entry("port", func(s *settings.Settings) { s.Postgres.Port = 0 }, "postgres.port"),
 		Entry("host", func(s *settings.Settings) { s.Postgres.Host = "" }, "postgres.host"),
 		Entry("user", func(s *settings.Settings) { s.Postgres.User = "" }, "postgres.user"),
@@ -329,6 +333,13 @@ var _ = Describe("Validate", func() {
 		Entry("a password after a single slash", "https:/user:secret@collector:4318"),
 		Entry("a password after three slashes", "http:///user:secret@collector:4318"),
 	)
+
+	It("leaves keepConnections off by default, and accepts it with 3 connections", func() {
+		s := mustLoad("minimal.yaml")
+		Expect(s.Postgres.KeepConnections).To(BeFalse())
+		s.Postgres.KeepConnections, s.Postgres.MaxConnections = true, 3
+		Expect(s.Validate()).To(Succeed())
+	})
 
 	It("reports every problem at once", func() {
 		s := mustLoad("minimal.yaml")

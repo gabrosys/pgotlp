@@ -6,6 +6,7 @@ postgres:
   passwordFile: secrets/pg-password
   database: app
   maxConnections: 8
+  keepConnections: true
 planInterval: 1m
 defaultInterval: 45s
 groups:

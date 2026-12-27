@@ -1,7 +1,9 @@
 package safe_test
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -10,6 +12,11 @@ import (
 	"github.com/gabrosys/pgotlp/internal/logtest"
 	"github.com/gabrosys/pgotlp/safe"
 )
+
+// panicHandler panics at every record.
+type panicHandler struct{ slog.Handler }
+
+func (panicHandler) Handle(context.Context, slog.Record) error { panic("the log handler broke") }
 
 var _ = Describe("safe", func() {
 	rec, logger := logtest.New()
@@ -27,6 +34,11 @@ var _ = Describe("safe", func() {
 		Expect(got[0]).To(ContainSubstring("panic: boom"))
 		Expect(got[0]).To(ContainSubstring(`stack=`))
 		Expect(got[0]).To(ContainSubstring("safe_test.go"))
+	})
+
+	It("Call returns true when the logger panics as well", func() {
+		broken := slog.New(panicHandler{logger.Handler()})
+		Expect(safe.Call(broken, "the broken logger", func() { panic("boom") })).To(BeTrue())
 	})
 
 	It("Call returns false and logs nothing when fn returns", func() {

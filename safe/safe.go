@@ -19,7 +19,7 @@ var (
 
 // Call runs fn; a panic in fn is logged with its value and the stack, and Call returns true. The value
 // is printed with %v, so never panic with secret content. A site (what) that panics again with the same
-// text logs nothing until a Call of it returns normally. A nil logger discards.
+// text logs nothing until a Call of it returns normally. A nil logger discards, and a panic of the logger is dropped.
 func Call(logger *slog.Logger, what string, fn func()) (panicked bool) {
 	defer func() {
 		p := recover()
@@ -33,6 +33,7 @@ func Call(logger *slog.Logger, what string, fn func()) (panicked bool) {
 			return
 		}
 		if logger != nil {
+			defer func() { _ = recover() }() // the logger's own panic has nowhere to go
 			logger.Error("recovered from a panic", "error", text, "in", what, "stack", string(debug.Stack()))
 		}
 	}()

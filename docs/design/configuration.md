@@ -15,6 +15,7 @@ The engine reads its settings through `engine.Config` ([architecture.md](archite
 | `postgres.passwordFile` | empty | A file read at every connect; empty means no password |
 | `postgres.database` | `postgres` | Required. The facts round's database and the default target database |
 | `postgres.maxConnections` | 4 | At least 1. Connections open at once, dials included. With 1, a slow query holds back the others ([engine.md](engine.md#scheduling)) |
+| `postgres.keepConnections` | `false` | `true` keeps the connections of the queries open between runs, which saves PostgreSQL the cost of new ones, and closes those to a database that a `DROP DATABASE` waits for ([engine.md](engine.md#execution)). Needs `postgres.maxConnections` of at least 3 |
 | `metricPrefix` | empty | Starts every query metric name |
 | `planInterval` | 30s | At least 1s. The planning cycle |
 | `defaultInterval` | 30s | At least 1s. The interval of a query that no group matches |
