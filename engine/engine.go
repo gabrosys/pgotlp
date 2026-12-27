@@ -916,8 +916,8 @@ func (e *engine) countSeries() {
 	e.stats.Series(e.store.Series())
 }
 
-// recordEvent counts the result of an event run that is still planned on the window it began on, moves
-// that window past an ok or capped run and hands that run's records to sink's queue.
+// recordEvent counts the result of an event run that is still planned on the window it began on, and hands the records
+// of an ok or capped run to sink's queue. A run that leaves rows for the next one counts as capped.
 func (e *engine) recordEvent(ctx context.Context, res executor.Result, sink *eventSink) {
 	if ctx.Err() != nil {
 		return
@@ -925,11 +925,18 @@ func (e *engine) recordEvent(ctx context.Context, res executor.Result, sink *eve
 	job := res.Job
 	logger := logctx.From(ctx)
 	e.plan.whileEventPlanned(job, func(sensitive bool) {
-		switch res.Outcome {
+		outcome := res.Outcome
+		switch outcome {
 		case selfmetrics.OutcomeOK, selfmetrics.OutcomeCapped:
 			// A false predicate reads no window; a window replaced in flight belongs to a job counted anew.
-			if res.Event != nil && !e.plan.windows.Finish(res.Event, runQueue{ctx: ctx, sink: sink}, sink.limits.MaxOverlapHashes, e.stats) {
-				return
+			if res.Event != nil {
+				left, ok := e.plan.windows.Finish(res.Event, runQueue{ctx: ctx, sink: sink}, sink.limits.MaxOverlapHashes, e.stats)
+				if !ok {
+					return
+				}
+				if left {
+					outcome = selfmetrics.OutcomeCapped
+				}
 			}
 			e.eventErrs.Succeeded(logger, job.Query, job.Database)
 		case selfmetrics.OutcomeSkipped:
@@ -937,17 +944,20 @@ func (e *engine) recordEvent(ctx context.Context, res executor.Result, sink *eve
 			case errors.Is(res.Err, planner.ErrSuperuser):
 				e.requestFacts()
 			case errors.Is(res.Err, pg.ErrNoSlot):
-				e.eventErrs.Failed(logger, job.Query, job.Database, res.Outcome, res.Err, sensitive)
+				e.eventErrs.Failed(logger, job.Query, job.Database, outcome, res.Err, sensitive)
 			}
 		case selfmetrics.OutcomeError, selfmetrics.OutcomeTimeout, selfmetrics.OutcomeDenied:
+			if outcome == selfmetrics.OutcomeTimeout {
+				e.plan.windows.Shorten(events.Key{Query: job.Query, Database: job.Database}, job.Event)
+			}
 			if res.Err != nil {
-				e.eventErrs.Failed(logger, job.Query, job.Database, res.Outcome, res.Err, sensitive)
+				e.eventErrs.Failed(logger, job.Query, job.Database, outcome, res.Err, sensitive)
 			}
 		}
 		if res.ConnectionLost {
 			e.requestFacts()
 		}
-		e.stats.EventRun(job.Query, job.Database, res.Outcome, res.Started)
+		e.stats.EventRun(job.Query, job.Database, outcome, res.Started)
 	})
 }
 

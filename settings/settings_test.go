@@ -420,9 +420,9 @@ var _ = Describe("events defaults", func() {
 			MaxRecordsPerRequest: 1000,
 			Limits: settings.EventLimits{
 				MaxRowsPerRun:    10000,
-				MaxBytesPerRun:   1048576,
+				MaxBytesPerRun:   4194304,
 				MaxRecordBytes:   65536,
-				MaxQueuedBytes:   4194304,
+				MaxQueuedBytes:   16777216,
 				MaxOverlapHashes: 50000,
 			},
 		}))

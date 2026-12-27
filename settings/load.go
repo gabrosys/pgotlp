@@ -65,9 +65,9 @@ func DefaultEvents() Events {
 		MaxRecordsPerRequest: 1000,
 		Limits: EventLimits{
 			MaxRowsPerRun:    10000,
-			MaxBytesPerRun:   1 << 20,
+			MaxBytesPerRun:   4 << 20,
 			MaxRecordBytes:   64 << 10,
-			MaxQueuedBytes:   4 << 20,
+			MaxQueuedBytes:   16 << 20,
 			MaxOverlapHashes: 50000,
 		},
 	}

@@ -119,7 +119,7 @@ session_started:
   instances: all
 ```
 
-Each run starts `tolerance` before the previous run's upper bound, so rows that commit late are not missed. A row read twice in that overlap is sent once, up to `events.limits.maxOverlapHashes` remembered rows; past it the row can repeat, and `pgotlp_event_overlap_unkept_total` counts it.
+Each run starts `tolerance` before the previous run's upper bound, so rows that commit late are not missed. A row read twice in that overlap is sent once, up to `events.limits.maxOverlapHashes` remembered rows; past it the row can repeat, and `pgotlp_event_overlap_unkept_total` counts it. A run that hits a limit or finds the queue full leaves its rows in the database, and the next runs send them.
 
 ### Server log
 

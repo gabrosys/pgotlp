@@ -87,7 +87,11 @@ func (r *runner) run(ctx context.Context) executor.Result {
 	GinkgoWriter.Println("outcome", res.Outcome, "error", res.Err)
 	if res.Outcome == selfmetrics.OutcomeOK || res.Outcome == selfmetrics.OutcomeCapped {
 		Expect(res.Event).NotTo(BeNil())
-		Expect(r.windows.Finish(res.Event, r.queue, r.limits.MaxOverlapHashes, r.stats)).To(BeTrue())
+		left, ok := r.windows.Finish(res.Event, r.queue, r.limits.MaxOverlapHashes, r.stats)
+		Expect(ok).To(BeTrue())
+		if left {
+			res.Outcome = selfmetrics.OutcomeCapped
+		}
 	} else {
 		Expect(res.Event).To(BeNil())
 	}
@@ -99,18 +103,6 @@ func (r *runner) state() events.State {
 	s, ok := r.windows.Get(r.key(), r.def.Fingerprint)
 	Expect(ok).To(BeTrue())
 	return s
-}
-
-// body returns the body of rec by column name.
-func body(rec events.Record) map[string]attribute.Value {
-	GinkgoHelper()
-	b := rec.Record.Body()
-	Expect(b.Type()).To(Equal(attribute.MAP))
-	out := map[string]attribute.Value{}
-	for _, kv := range b.AsMap() {
-		out[string(kv.Key)] = kv.Value
-	}
-	return out
 }
 
 // timeOf parses the RFC 3339 string v.
@@ -246,11 +238,11 @@ var _ = Describe("Event run", func() {
 			func(_ *sources.EventQuery, l *settings.EventLimits) { l.MaxOverlapHashes = 1 })
 		Expect(r.run(ctx).Outcome).To(Equal(selfmetrics.OutcomeOK))
 		Expect(r.queue.take()).To(HaveLen(2))
-		Expect(r.counter("pgotlp_event_overlap_unkept_total", queryDB("postgres")...)).To(Equal(int64(2)))
+		Expect(r.counter("pgotlp_event_overlap_unkept_total", queryDB("postgres")...)).To(Equal(int64(1)))
 
 		Expect(r.run(ctx).Outcome).To(Equal(selfmetrics.OutcomeOK))
-		Expect(r.queue.take()).To(HaveLen(2))
-		Expect(r.counter("pgotlp_event_records_dropped_total", dropped("postgres", events.DropDuplicate)...)).To(BeZero())
+		Expect(r.queue.take()).To(HaveLen(1))
+		Expect(r.counter("pgotlp_event_records_dropped_total", dropped("postgres", events.DropDuplicate)...)).To(Equal(int64(1)))
 	})
 
 	It("row cap", func(ctx SpecContext) {
@@ -259,13 +251,106 @@ var _ = Describe("Event run", func() {
 			func(_ *sources.EventQuery, l *settings.EventLimits) { l.MaxRowsPerRun = 5 })
 		res := r.run(ctx)
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeCapped))
-		Expect(r.queue.take()).To(HaveLen(5))
-		u := res.Event.Upper
+		recs := r.queue.take()
+		Expect(recs).To(HaveLen(5))
+		Expect(body(recs[0])["id"].AsInt64()).To(Equal(int64(8)), "the oldest rows")
 
 		r.run(ctx)
-		recs := r.queue.take()
+		recs = r.queue.take()
 		Expect(recs).NotTo(BeEmpty())
-		Expect(timeOf(body(recs[0])["lo"])).To(BeTemporally("==", u.Add(-3*time.Second)))
+		Expect(timeOf(body(recs[0])["lo"])).To(BeTemporally("==", res.Event.Upper.Add(-3*time.Millisecond-3*time.Second)))
+	})
+
+	// drain runs r until a run leaves nothing, and returns how often each id arrived and the runs it took.
+	drain := func(ctx context.Context, r *runner) (ids map[int64]int, runs int) {
+		GinkgoHelper()
+		ids = map[int64]int{}
+		for {
+			res := r.run(ctx)
+			runs++
+			Expect(res.Err).NotTo(HaveOccurred())
+			for _, rec := range r.queue.take() {
+				ids[body(rec)["id"].AsInt64()]++
+			}
+			if res.Outcome == selfmetrics.OutcomeOK {
+				return ids, runs
+			}
+			Expect(runs).To(BeNumerically("<", 500))
+		}
+	}
+	// each is every id from 1 to n once.
+	each := func(n int) map[int64]int {
+		ids := map[int64]int{}
+		for i := range n {
+			ids[int64(i+1)] = 1
+		}
+		return ids
+	}
+	const byWindow = `SELECT id, ts FROM ev_left WHERE ts >= $1 AND ts < $2 ORDER BY id`
+
+	It("rows left by a burst", func(ctx SpecContext) {
+		table(ctx, "ev_left", "id int, ts timestamptz")
+		// Older than the tolerance, so a run that moved lower would lose them.
+		Expect(server.Exec(ctx, "INSERT INTO ev_left SELECT g, now() - interval '5 seconds' FROM generate_series(1, 230) g")).To(Succeed())
+		r := newRunner("postgres", byWindow, func(_ *sources.EventQuery, l *settings.EventLimits) { l.MaxRowsPerRun = 50 })
+		ids, runs := drain(ctx, r)
+		Expect(ids).To(Equal(each(230)))
+		Expect(runs).To(Equal(5))
+		Expect(r.counter("pgotlp_event_records_total", queryDB("postgres")...)).To(Equal(int64(230)))
+	})
+
+	It("rows left by a full queue", func(ctx SpecContext) {
+		table(ctx, "ev_left", "id int, ts timestamptz")
+		Expect(server.Exec(ctx, "INSERT INTO ev_left SELECT g, now() FROM generate_series(1, 20) g")).To(Succeed())
+		r := newRunner("postgres", byWindow)
+		r.queue.max = 1000
+		res := r.run(ctx)
+		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeCapped))
+		Expect(r.queue.take()).To(BeEmpty())
+		Expect(server.Exec(ctx, "INSERT INTO ev_left VALUES (21, now())")).To(Succeed())
+		Expect(r.run(ctx).Outcome).To(Equal(selfmetrics.OutcomeCapped))
+
+		r.queue.max = 1 << 30
+		ids, runs := drain(ctx, r)
+		Expect(ids).To(Equal(each(21)))
+		Expect(runs).To(Equal(1))
+	})
+
+	It("rows left of a long window", func(ctx SpecContext) {
+		table(ctx, "ev_left", "id int, ts timestamptz")
+		Expect(server.Exec(ctx, "INSERT INTO ev_left SELECT g, now() - g * interval '1 second' FROM generate_series(1, 1000) g")).To(Succeed())
+		// The first run reads 30 min, whose rows need five times the hashes there is room for.
+		r := newRunner("postgres", byWindow, func(q *sources.EventQuery, l *settings.EventLimits) {
+			q.Interval, l.MaxRowsPerRun, l.MaxOverlapHashes = 30*time.Minute, 50, 200
+		})
+		ids, _ := drain(ctx, r)
+		Expect(ids).To(Equal(each(1000)))
+		Expect(r.state().Span).To(BeZero())
+		Expect(r.counter("pgotlp_event_overlap_unkept_total", queryDB("postgres")...)).To(BeZero())
+	})
+
+	It("rows left of one instant", func(ctx SpecContext) {
+		table(ctx, "ev_left", "id int, ts timestamptz")
+		Expect(server.Exec(ctx, "INSERT INTO ev_left SELECT g, now() - interval '1 second' FROM generate_series(1, 300) g")).To(Succeed())
+		r := newRunner("postgres", byWindow, func(_ *sources.EventQuery, l *settings.EventLimits) {
+			l.MaxRowsPerRun, l.MaxOverlapHashes = 50, 100
+		})
+		ids, _ := drain(ctx, r)
+		Expect(ids).To(HaveLen(100))
+		Expect(ids).To(HaveEach(1))
+
+		Expect(server.Exec(ctx, "INSERT INTO ev_left VALUES (301, now())")).To(Succeed())
+		ids, runs := drain(ctx, r)
+		Expect(ids).To(Equal(map[int64]int{301: 1}))
+		Expect(runs).To(Equal(1))
+	})
+
+	It("rows left by a query that ignores its window", func(ctx SpecContext) {
+		r := newRunner("postgres", `SELECT g AS id, $1::timestamptz - interval '1 day' AS ts FROM generate_series(1, 8) g WHERE $1::timestamptz < $2`,
+			func(_ *sources.EventQuery, l *settings.EventLimits) { l.MaxRowsPerRun = 5 })
+		res := r.run(ctx)
+		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeCapped))
+		Expect(r.state().Upper).To(BeTemporally("==", res.Event.Upper))
 	})
 
 	It("byte cap", func(ctx SpecContext) {

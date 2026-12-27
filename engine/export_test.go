@@ -682,11 +682,12 @@ func collectedNames(ctx context.Context, e *engine) ([]string, error) {
 }
 
 // RecordEvent plans the event job job, finishes a run of it that read up to upper, then begins a run that reads
-// up to upper + 1s, replans job out and back in when replan is set, and records the result result makes of
+// up to upper + 10s, replans job out and back in when replan is set, and records the result result makes of
 // that run. It returns the job's window state before and after the record, and the event runs counted with
-// the result's outcome and the job's last success time, or zero, after it.
+// outcome and the job's last success time, or zero, after it.
 func RecordEvent(
-	ctx context.Context, job planner.Job, upper time.Time, replan bool, result func(*events.Run) executor.Result,
+	ctx context.Context, job planner.Job, upper time.Time, replan bool, outcome selfmetrics.Outcome,
+	result func(*events.Run) executor.Result,
 ) (before, after events.State, counted int64, lastSuccess float64, err error) {
 	e, err := newEngine(ctx, Options{Config: FileConfig("engine.yaml")}, nil)
 	if err != nil {
@@ -694,6 +695,7 @@ func RecordEvent(
 	}
 	ev := settings.DefaultEvents()
 	e.setEvents(ctx, settings.Settings{Events: &ev}, nil, nil)
+	e.events.Load().pipeline = newEventPipeline(resource.Empty())
 	defer e.teardown()
 	plan := planner.Plan{Jobs: []planner.Job{job}}
 	e.plan.setPlanned(planner.Plan{}, plan)
@@ -705,7 +707,7 @@ func RecordEvent(
 	e.plan.windows.Finish(first, Discard{}, 0, e.stats)
 	before, _ = e.plan.windows.Get(key, job.Fingerprint)
 
-	run := e.plan.windows.Begin(key, job.Event, upper.Add(time.Second), upper.Add(time.Second))
+	run := e.plan.windows.Begin(key, job.Event, upper.Add(10*time.Second), upper.Add(10*time.Second))
 	if replan {
 		e.plan.setPlanned(planner.Plan{}, planner.Plan{})
 		e.plan.setPlanned(planner.Plan{}, plan)
@@ -714,7 +716,7 @@ func RecordEvent(
 	e.recordEvent(ctx, res, e.events.Load())
 
 	after, _ = e.plan.windows.Get(key, job.Fingerprint)
-	if counted, err = runs(ctx, e, "pgotlp_event_runs_total", job, res.Outcome); err != nil {
+	if counted, err = runs(ctx, e, "pgotlp_event_runs_total", job, outcome); err != nil {
 		return before, after, 0, 0, errors.Join(err, e.mp.Shutdown(ctx))
 	}
 	lastSuccess, err = lastValue(ctx, e, "pgotlp_event_last_success_timestamp_seconds", job)
