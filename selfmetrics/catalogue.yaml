@@ -85,7 +85,7 @@
   name: pgotlp_event_records_dropped_total
   instrument: counter
   unit: "{record}"
-  description: Event rows and records dropped, by reason (outside_window, conversion, duplicate, too_large, queue_full, export).
+  description: Event rows and records dropped, by reason (outside_window, conversion, duplicate, too_large, export).
   attributes: [query, database, reason]
 - component: engine
   name: pgotlp_event_queue_bytes

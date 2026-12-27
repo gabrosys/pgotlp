@@ -88,3 +88,15 @@ func dropped(database string, reason events.DropReason) []attribute.KeyValue {
 func queryDB(database string) []attribute.KeyValue {
 	return []attribute.KeyValue{attribute.String("query", "ev"), attribute.String("database", database)}
 }
+
+// body returns the body of rec by column name.
+func body(rec events.Record) map[string]attribute.Value {
+	GinkgoHelper()
+	b := rec.Record.Body()
+	Expect(b.Type()).To(Equal(attribute.MAP))
+	out := map[string]attribute.Value{}
+	for _, kv := range b.AsMap() {
+		out[string(kv.Key)] = kv.Value
+	}
+	return out
+}

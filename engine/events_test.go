@@ -114,7 +114,7 @@ var _ = Describe("Event run results", func() {
 
 	It("false predicate", func(ctx SpecContext) {
 		lctx, lines := withLines(ctx)
-		before, after, ok, last, err := engine.RecordEvent(lctx, job, upper, false, func(*events.Run) executor.Result {
+		before, after, ok, last, err := engine.RecordEvent(lctx, job, upper, false, selfmetrics.OutcomeOK, func(*events.Run) executor.Result {
 			return executor.Result{Job: job, Outcome: selfmetrics.OutcomeOK, Started: started}
 		})
 		Expect(err).NotTo(HaveOccurred())
@@ -124,8 +124,28 @@ var _ = Describe("Event run results", func() {
 		Expect(lines()).NotTo(ContainElement(ContainSubstring("panic")))
 	})
 
+	It("counts a run the queue refuses as capped, not as a success", func(ctx SpecContext) {
+		before, after, capped, last, err := engine.RecordEvent(ctx, job, upper, false, selfmetrics.OutcomeCapped, func(run *events.Run) executor.Result {
+			run.Records = []events.Record{{Query: "ev", Database: "app", Size: 1 << 30}}
+			return executor.Result{Job: job, Outcome: selfmetrics.OutcomeOK, Started: started, Event: run}
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(capped).To(Equal(int64(1)))
+		Expect(last).To(BeZero())
+		Expect(after).To(Equal(before))
+	})
+
+	It("makes the window after a timeout shorter", func(ctx SpecContext) {
+		_, after, timeouts, _, err := engine.RecordEvent(ctx, job, upper, false, selfmetrics.OutcomeTimeout, func(*events.Run) executor.Result {
+			return executor.Result{Job: job, Outcome: selfmetrics.OutcomeTimeout, Started: started, Err: context.DeadlineExceeded}
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(timeouts).To(Equal(int64(1)))
+		Expect(after.Span).To(Equal(5 * time.Second))
+	})
+
 	It("window changed in flight", func(ctx SpecContext) {
-		_, after, ok, last, err := engine.RecordEvent(ctx, job, upper, true, func(run *events.Run) executor.Result {
+		_, after, ok, last, err := engine.RecordEvent(ctx, job, upper, true, selfmetrics.OutcomeOK, func(run *events.Run) executor.Result {
 			return executor.Result{Job: job, Outcome: selfmetrics.OutcomeOK, Started: started, Event: run}
 		})
 		Expect(err).NotTo(HaveOccurred())
@@ -137,7 +157,7 @@ var _ = Describe("Event run results", func() {
 	It("failed run log", func(ctx SpecContext) {
 		lctx, lines := withLines(ctx)
 		pgErr := &pgconn.PgError{Severity: "ERROR", Code: "42P18", Message: "could not determine data type of parameter $1"}
-		before, after, failed, _, err := engine.RecordEvent(lctx, job, upper, false, func(*events.Run) executor.Result {
+		before, after, failed, _, err := engine.RecordEvent(lctx, job, upper, false, selfmetrics.OutcomeError, func(*events.Run) executor.Result {
 			return executor.Result{Job: job, Outcome: selfmetrics.OutcomeError, Started: started, Err: fmt.Errorf("event query: %w", pgErr)}
 		})
 		Expect(err).NotTo(HaveOccurred())
@@ -281,7 +301,8 @@ var _ = Describe("Resource reload", func() {
 		lower := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
 		run := windows.Load().Begin(key, &d, lower.Add(ev.Tolerance), lower.Add(ev.Tolerance))
 		Expect(run).NotTo(BeNil())
-		Expect(windows.Load().Finish(run, engine.Discard{}, 0, selfmetrics.NewStats())).To(BeTrue())
+		_, ok := windows.Load().Finish(run, engine.Discard{}, 0, selfmetrics.NewStats())
+		Expect(ok).To(BeTrue())
 
 		h.advance(func() bool {
 			v, ok := h.lastValue("pgotlp_exports_total", map[string]string{"outcome": "ok"})

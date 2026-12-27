@@ -143,7 +143,8 @@ var _ = Describe("Event planning", func() {
 			upper := lower.Add(q.Tolerance)
 			run := windows.Load().Begin(key, &d, upper, upper)
 			Expect(run).NotTo(BeNil())
-			Expect(windows.Load().Finish(run, engine.Discard{}, 0, selfmetrics.NewStats())).To(BeTrue())
+			_, ok = windows.Load().Finish(run, engine.Discard{}, 0, selfmetrics.NewStats())
+			Expect(ok).To(BeTrue())
 		}
 		h.advance(func() bool { return plans() == 1 })
 		succeed(ev)

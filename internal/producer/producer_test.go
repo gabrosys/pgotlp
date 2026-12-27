@@ -38,7 +38,7 @@ var _ = Describe("Producer", func() {
 	)
 
 	put := func(q string, samples ...queries.Sample) {
-		Expect(store.Put(snapshot.Key{Query: q, Database: "app"}, "fp", samples, obs)).To(Succeed())
+		Expect(store.Put(snapshot.Key{Query: q, Database: "app"}, "fp", samples, obs, time.Time{})).To(Succeed())
 	}
 	produce := func() []metricdata.Metrics {
 		sms, err := prod.Produce(context.Background())

@@ -20,7 +20,7 @@ Metrics the engine reports about itself. The engine also exports the Go runtime 
 | `pgotlp_event_runs_total` | counter | `{run}` | `query`, `database`, `outcome` | Event query runs by outcome (ok, error, timeout, skipped, capped, denied). |
 | `pgotlp_event_last_success_timestamp_seconds` | gauge | `s` | `query`, `database` | Unix time of the last run of an event query with outcome ok. |
 | `pgotlp_event_records_total` | counter | `{record}` | `query`, `database` | Event records put in the queue. |
-| `pgotlp_event_records_dropped_total` | counter | `{record}` | `query`, `database`, `reason` | Event rows and records dropped, by reason (outside_window, conversion, duplicate, too_large, queue_full, export). |
+| `pgotlp_event_records_dropped_total` | counter | `{record}` | `query`, `database`, `reason` | Event rows and records dropped, by reason (outside_window, conversion, duplicate, too_large, export). |
 | `pgotlp_event_queue_bytes` | gauge | `By` |  | Event records waiting for export, as the sum of their sizes (each body's JSON length plus the memory the record holds beyond it) and of the queue's unused slots. |
 | `pgotlp_event_overlap_unkept_total` | counter | `{row}` | `query`, `database` | Overlap rows of an event query whose hashes were not kept because the overlap sets were full. |
 | `otel.sdk.exporter.log.exported` | counter | `{log_record}` | `error.type`, `otel.component.type`, `otel.component.name`, `server.address`, `server.port` | Event and server log records an export request sent; rejected records count as failed with error.type=rejected. error.type is set only on failure. otel.component.name ends in /0 for the events exporter and /1 for the logs exporter. |

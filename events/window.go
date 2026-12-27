@@ -16,9 +16,10 @@ type Key struct{ Query, Database string }
 
 // State is the window state of one event query on one database.
 type State struct {
-	Lower   time.Time           // zero until a run succeeds: the next run is a first run
-	Upper   time.Time           // the upper bound of the last successful run
-	Overlap map[uint64]struct{} // hashes of that run's rows whose event time is in [Upper − tolerance, Upper); never written once set
+	Lower   time.Time        // zero until a run read its window: the next run is a first run
+	Upper   time.Time        // every window before it is finished; zero until one is
+	Span    time.Duration    // how far past Upper the next run reads at most; zero means up to the server's now()
+	Overlap map[uint64]int64 // the event time, in Unix microseconds, of each row by its hash that later runs skip; never written once set
 }
 
 // First reports whether the next run is a first run.
@@ -35,6 +36,7 @@ type Windows struct {
 type window struct {
 	fingerprint string
 	state       State
+	unread      time.Duration // what the last run begun had to read past the last finished window; zero once it is finished
 }
 
 // Plan keeps the state of each job of planned, keyed to its fingerprint, whose fingerprint is unchanged,
@@ -68,69 +70,110 @@ func (w *Windows) Get(k Key, fingerprint string) (State, bool) {
 	return State{}, false
 }
 
-// Begin starts a run of d on k's database that reads up to upper, the server's time, and started at
-// started; nil when the plan has no job k with d's fingerprint. A first run reads from upper − interval −
-// tolerance, any other from the state's Lower.
-func (w *Windows) Begin(k Key, d *Definition, upper, started time.Time) *Run {
+// Begin starts a run of d on k's database that reads up to now, the server's time, or to the state's Span if that ends
+// earlier, and started at started; nil when the plan has no job k with d's fingerprint. A first run reads from
+// now − interval − tolerance, any other from the state's Lower.
+func (w *Windows) Begin(k Key, d *Definition, now, started time.Time) *Run {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	cur, ok := w.states[k]
 	if !ok || cur.fingerprint != d.Fingerprint {
 		return nil
 	}
-	upper = upper.UTC()
-	lower := cur.state.Lower
+	r := &Run{
+		Key: k, Lower: cur.state.Lower, Upper: now.UTC(), Dropped: map[DropReason]int{},
+		def: d, started: started, prev: cur.state.Overlap, window: cur,
+	}
 	if cur.state.First() {
-		lower = upper.Add(-d.Interval - d.Tolerance)
+		r.Lower = r.Upper.Add(-d.Interval - d.Tolerance)
 	}
-	return &Run{
-		Key: k, Lower: lower, Upper: upper, Dropped: map[DropReason]int{},
-		def: d, started: started, prev: cur.state.Overlap, overlap: map[uint64]struct{}{}, window: cur,
+	r.from = cur.state.Upper
+	if r.from.IsZero() {
+		r.from = r.Lower
 	}
+	if end := r.from.Add(cur.state.Span); cur.state.Span > 0 && end.Before(r.Upper) {
+		r.Upper, r.cut = end, true
+	}
+	cur.unread = r.Upper.Sub(r.from)
+	return r
 }
 
-// Finish ends r, a run that read its window to the end or to a cap, and counts it in stats. When r's job is
-// still the one r began on, lower moves to r's upper − tolerance; r's overlap set is kept unless every set
-// together would pass maxHashes, and then none is kept and its rows count as unkept; q takes r's records,
-// all or none, and a refusal counts them as queue_full. It reports whether r's job was still the same.
-func (w *Windows) Finish(r *Run, q Queue, maxHashes int, stats *selfmetrics.Stats) bool {
-	unkept, ok := w.advance(r, maxHashes)
-	if !ok {
-		return false
+// Finish ends r, a run that read its window, and counts it in stats. q takes r's records, all or none. left reports that
+// r left rows behind; ok is false, and nothing happens, when r's job is no longer the one r began on. The sets of every
+// job hold at most maxHashes hashes together.
+//
+//   - lower moves to r's upper − tolerance, or to the oldest row left behind − tolerance, and never back.
+//   - When rows stay behind and the hashes don't fit, lower moves up until those of the rows before them do. An instant
+//     with more rows than that is given up.
+//   - Records q refuses change nothing: the next run reads them again.
+func (w *Windows) Finish(r *Run, q Queue, maxHashes int, stats *selfmetrics.Stats) (left, ok bool) {
+	r.End()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	cur, ok := w.states[r.Key]
+	if !ok || cur != r.window {
+		return false, false
 	}
+	cur.unread = 0
+	cur.state.Lower = r.Lower
+	end := r.Upper // every row before it is sent once q takes r's records
+	if r.left {
+		end = time.UnixMicro(r.bound).UTC()
+	}
+	next := State{Lower: later(r.Lower, end.Add(-r.def.Tolerance)), Upper: later(r.from, end)}
+	if r.left || r.cut {
+		next.Span = max(2*next.Upper.Sub(r.from), r.def.Interval)
+	}
+	if r.left {
+		cur.state.Span = next.Span
+	}
+
 	query, db := r.Key.Query, r.Key.Database
+	if len(r.Records) > 0 {
+		if !q.Enqueue(r.Records) {
+			return true, true
+		}
+		stats.EventRecords(query, db, len(r.Records))
+	}
 	for reason, n := range r.Dropped {
 		if n > 0 {
 			stats.EventDropped(query, db, string(reason), n)
 		}
 	}
+	room := maxHashes - w.hashes + len(r.prev)
+	set := r.hashes(next.Lower)
+	if r.left {
+		var fits bool
+		if next.Lower, fits = r.fit(set, next.Lower, room); !fits {
+			next.Span = 0
+		}
+	}
+	var unkept int
+	next.Overlap, unkept = r.trim(set, next.Lower, room)
+	w.hashes += len(next.Overlap) - len(r.prev)
 	if unkept > 0 {
 		stats.EventOverlapUnkept(query, db, unkept)
 	}
-	if len(r.Records) == 0 {
-		return true
-	}
-	if q.Enqueue(r.Records) {
-		stats.EventRecords(query, db, len(r.Records))
-	} else {
-		stats.EventDropped(query, db, string(DropQueueFull), len(r.Records))
-	}
-	return true
+	cur.state = next
+	return r.left || r.cut || r.stopped, true
 }
 
-// advance moves the window of r's job past r and returns the overlap hashes it didn't keep.
-func (w *Windows) advance(r *Run, maxHashes int) (unkept int, ok bool) {
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// Shorten makes the next run of d on k's database read half of what the last one, which timed out, had to read, but at
+// least one interval.
+func (w *Windows) Shorten(k Key, d *Definition) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	cur, ok := w.states[r.Key]
-	if !ok || cur != r.window {
-		return 0, false
+	cur, ok := w.states[k]
+	if !ok || cur.fingerprint != d.Fingerprint || cur.state.First() || cur.unread == 0 {
+		return
 	}
-	kept := r.overlap
-	if w.hashes-len(cur.state.Overlap)+len(kept) > maxHashes {
-		unkept, kept = len(kept), nil
-	}
-	w.hashes += len(kept) - len(cur.state.Overlap)
-	cur.state = State{Lower: r.Upper.Add(-r.def.Tolerance), Upper: r.Upper, Overlap: kept}
-	return unkept, true
+	cur.state.Span = max((cur.unread / 2).Truncate(time.Microsecond), d.Interval)
+	cur.unread = 0
 }

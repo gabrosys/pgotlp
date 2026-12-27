@@ -425,6 +425,7 @@ func (e *Executor) collectEvents(ctx context.Context, tx pgx.Tx, job planner.Job
 		read++
 		if !run.Row(rows.RawValues()) {
 			e.stopStatement(ctx, tx, job, "send the cancel request at the event cap")
+			run.End()
 			res.Event = run
 			return true, nil
 		}
@@ -437,6 +438,7 @@ func (e *Executor) collectEvents(ctx context.Context, tx pgx.Tx, job planner.Job
 			return false, fmt.Errorf("event query %s: %w", job.Query, err)
 		}
 	}
+	run.End()
 	res.Event = run
 	return false, nil
 }

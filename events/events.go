@@ -66,5 +66,4 @@ const (
 	DropConversion    DropReason = "conversion"
 	DropDuplicate     DropReason = "duplicate"
 	DropTooLarge      DropReason = "too_large"
-	DropQueueFull     DropReason = "queue_full"
 )

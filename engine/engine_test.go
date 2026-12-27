@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,6 +28,7 @@ import (
 	"github.com/gabrosys/pgotlp/engine"
 	"github.com/gabrosys/pgotlp/export"
 	"github.com/gabrosys/pgotlp/internal/clock"
+	"github.com/gabrosys/pgotlp/internal/clock/clocktest"
 	"github.com/gabrosys/pgotlp/internal/executor"
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/logtest"
@@ -35,6 +37,7 @@ import (
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/selfmetrics"
+	"github.com/gabrosys/pgotlp/settings"
 	testfixture "github.com/gabrosys/pgotlp/test/fixture"
 	"github.com/gabrosys/pgotlp/test/otlptest"
 )
@@ -450,6 +453,58 @@ var _ = DescribeTable("A failed run",
 	Entry("when denied", selfmetrics.OutcomeDenied),
 	Entry("over the series cap", selfmetrics.OutcomeCapped),
 )
+
+var _ = Describe("A stored result", func() {
+	stored := func(ctx context.Context, interval, took time.Duration) (*engine.StoredResult, *clocktest.Fake) {
+		GinkgoHelper()
+		clk := clocktest.New(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+		DeferCleanup(clock.Set(clk))
+		job := planner.Job{Query: "backends", Database: "app", Fingerprint: "f", Interval: interval}
+		res, err := engine.RecordOK(ctx, job, settings.Limits{QueryTimeout: 10 * time.Second}, took)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(res.Close)
+		return res, clk
+	}
+
+	DescribeTable("expires three intervals, one run deadline and 10 s after the end of its run",
+		func(ctx SpecContext, interval, took, last, rest time.Duration) {
+			res, clk := stored(ctx, interval, took)
+			clk.Step(last)
+			Expect(res.Exported()).To(BeTrue())
+			clk.Step(rest)
+			Expect(res.Exported()).To(BeFalse())
+		},
+		Entry("with the default interval", 30*time.Second, 5*time.Second, 112*time.Second-time.Millisecond, time.Millisecond),
+		Entry("with an interval shorter than its run", time.Second, 10*time.Second, 24*time.Second, time.Second),
+	)
+
+	It("stays with the longest interval cache_seconds gives", func(ctx SpecContext) {
+		res, clk := stored(ctx, math.MaxInt64, time.Second)
+		clk.Step(365 * 24 * time.Hour)
+		Expect(res.Exported()).To(BeTrue())
+	})
+
+	It("leaves pgotlp_series at the next facts round: the series of an expired result", func(ctx SpecContext) {
+		series := func(res *engine.StoredResult) int64 {
+			GinkgoHelper()
+			rm, err := res.Collect(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					if g, ok := m.Data.(metricdata.Gauge[float64]); ok && m.Name == "pgotlp_series" {
+						return int64(g.DataPoints[0].Value)
+					}
+				}
+			}
+			return -1
+		}
+		res, clk := stored(ctx, time.Second, time.Second)
+		Expect(series(res)).To(Equal(int64(1)))
+		clk.Step(25 * time.Second)
+		res.FactsRound()
+		Expect(series(res)).To(BeZero())
+	})
+})
 
 var _ = Describe("Run bookkeeping", func() {
 	It("logs a bookkeeping panic with its stack and keeps running the job", func(ctx SpecContext) {

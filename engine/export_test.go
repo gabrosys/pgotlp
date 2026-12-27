@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/gabrosys/pgotlp/events"
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/clock"
 	"github.com/gabrosys/pgotlp/internal/executor"
 	"github.com/gabrosys/pgotlp/internal/producer"
 	"github.com/gabrosys/pgotlp/internal/scheduler"
@@ -84,7 +86,7 @@ func CollectWithExtra(ctx context.Context, o Options, samples []queries.Sample) 
 	}
 	e.active.Store(true)
 	e.recordRound(RoundOK, nil, 0, planner.Facts{})
-	if err := e.store.Put(snapshot.Key{Query: "q", Database: "app"}, "fp", samples, time.Now()); err != nil {
+	if err := e.store.Put(snapshot.Key{Query: "q", Database: "app"}, "fp", samples, time.Now(), time.Time{}); err != nil {
 		return rm, errors.Join(err, e.mp.Shutdown(ctx))
 	}
 	err = e.reader.Collect(ctx, &rm)
@@ -153,7 +155,7 @@ func RunWithBrokenBookkeeping(ctx context.Context, job planner.Job, n int) (erro
 	e.plan = nil
 	key := snapshot.Key{Query: job.Query, Database: job.Database}
 	sample := queries.Sample{Metric: job.Query + "_value", Kind: queries.KindGauge, Value: 1}
-	if err := e.store.Put(key, job.Fingerprint, []queries.Sample{sample}, time.Now()); err != nil {
+	if err := e.store.Put(key, job.Fingerprint, []queries.Sample{sample}, time.Now(), time.Time{}); err != nil {
 		return 0, false, errors.Join(err, e.mp.Shutdown(ctx))
 	}
 
@@ -194,11 +196,11 @@ func RecordResult(ctx context.Context, res executor.Result) (kept bool, runs int
 	key := snapshot.Key{Query: job.Query, Database: job.Database}
 	e.plan.planned = map[snapshot.Key]string{key: job.Fingerprint}
 	sample := queries.Sample{Metric: job.Query + "_value", Kind: queries.KindGauge, Value: 1}
-	if err := e.store.Put(key, job.Fingerprint, []queries.Sample{sample}, time.Now()); err != nil {
+	if err := e.store.Put(key, job.Fingerprint, []queries.Sample{sample}, time.Now(), time.Time{}); err != nil {
 		return false, 0, errors.Join(err, e.mp.Shutdown(ctx))
 	}
 
-	e.record(ctx, res)
+	e.record(ctx, res, time.Minute)
 	points, _ := e.store.Points()
 	for _, p := range points {
 		kept = kept || p.Key == key
@@ -206,6 +208,46 @@ func RecordResult(ctx context.Context, res executor.Result) (kept bool, runs int
 	runs, err = queryRuns(ctx, e, job, res.Outcome)
 	return kept, runs, errors.Join(err, e.mp.Shutdown(ctx))
 }
+
+// StoredResult is an engine that recorded one ok run of a job.
+type StoredResult struct {
+	e   *engine
+	key snapshot.Key
+}
+
+// RecordOK records an ok run of job that ends now, took so long under limits and gives one series.
+func RecordOK(ctx context.Context, job planner.Job, limits settings.Limits, took time.Duration) (*StoredResult, error) {
+	e, err := newEngine(ctx, Options{Config: FileConfig("engine.yaml")}, nil)
+	if err != nil {
+		return nil, err
+	}
+	key := snapshot.Key{Query: job.Query, Database: job.Database}
+	e.plan.planned = map[snapshot.Key]string{key: job.Fingerprint}
+	sample := queries.Sample{Metric: job.Query + "_value", Kind: queries.KindGauge, Value: 1}
+	res := executor.Result{
+		Job: job, Outcome: selfmetrics.OutcomeOK, Samples: []queries.Sample{sample}, Started: clock.Now().Add(-took), Duration: took,
+	}
+	e.record(ctx, res, executor.RunTimeout(limits))
+	return &StoredResult{e: e, key: key}, nil
+}
+
+// Exported reports whether an export would send the series now.
+func (s *StoredResult) Exported() bool {
+	points, _ := s.e.store.Points()
+	return slices.ContainsFunc(points, func(p snapshot.Point) bool { return p.Key == s.key })
+}
+
+// FactsRound ends a facts round.
+func (s *StoredResult) FactsRound() { s.e.recordRound(RoundOK, nil, 0, planner.Facts{}) }
+
+// Collect collects the engine's metrics once.
+func (s *StoredResult) Collect(ctx context.Context) (rm metricdata.ResourceMetrics, err error) {
+	err = s.e.reader.Collect(ctx, &rm)
+	return rm, err
+}
+
+// Close shuts the engine's meter provider down.
+func (s *StoredResult) Close(ctx context.Context) error { return s.e.mp.Shutdown(ctx) }
 
 // RecordFromSource plans res's job as a query that source of cfg defines and records res.
 func RecordFromSource(ctx context.Context, cfg Config, source string, res executor.Result) error {
@@ -215,7 +257,7 @@ func RecordFromSource(ctx context.Context, cfg Config, source string, res execut
 	}
 	e.plan.current = &configuration{result: sources.Result{Entries: []sources.Entry{{Key: res.Job.Query, Source: source}}}}
 	e.plan.publish(ctx, planner.Plan{Jobs: []planner.Job{res.Job}}, planner.Plan{})
-	e.record(ctx, res)
+	e.record(ctx, res, time.Minute)
 	return e.mp.Shutdown(ctx)
 }
 
@@ -227,7 +269,7 @@ func RecordAll(ctx context.Context, results ...executor.Result) error {
 	}
 	for _, res := range results {
 		e.plan.planned = map[snapshot.Key]string{{Query: res.Job.Query, Database: res.Job.Database}: res.Job.Fingerprint}
-		e.record(ctx, res)
+		e.record(ctx, res, time.Minute)
 	}
 	return e.mp.Shutdown(ctx)
 }
@@ -258,10 +300,10 @@ func RecordFailureBetweenSuccesses(ctx context.Context, failed executor.Result) 
 	}
 
 	t0 = time.Now()
-	e.record(ctx, ok(10, t0))
-	e.record(ctx, failed)
+	e.record(ctx, ok(10, t0), time.Minute)
+	e.record(ctx, failed, time.Minute)
 	exported, _ = exportedKey()
-	e.record(ctx, ok(15, t0.Add(time.Minute)))
+	e.record(ctx, ok(15, t0.Add(time.Minute)), time.Minute)
 	_, start = exportedKey()
 	return exported, start, t0, e.mp.Shutdown(ctx)
 }
@@ -439,9 +481,9 @@ func EarlyFactsAfterRefusal(ctx context.Context) (pending int, timerArmed bool, 
 		return executor.Result{Job: job, Outcome: selfmetrics.OutcomeSkipped, Err: planner.ErrSuperuser}
 	}
 
-	e.record(ctx, refused(first))
+	e.record(ctx, refused(first), time.Minute)
 	<-e.early
-	e.record(ctx, refused(second))
+	e.record(ctx, refused(second), time.Minute)
 	e.onEarlyFacts(ctx)
 	return len(e.early), e.factsTimer != nil, e.mp.Shutdown(ctx)
 }
@@ -640,11 +682,12 @@ func collectedNames(ctx context.Context, e *engine) ([]string, error) {
 }
 
 // RecordEvent plans the event job job, finishes a run of it that read up to upper, then begins a run that reads
-// up to upper + 1s, replans job out and back in when replan is set, and records the result result makes of
+// up to upper + 10s, replans job out and back in when replan is set, and records the result result makes of
 // that run. It returns the job's window state before and after the record, and the event runs counted with
-// the result's outcome and the job's last success time, or zero, after it.
+// outcome and the job's last success time, or zero, after it.
 func RecordEvent(
-	ctx context.Context, job planner.Job, upper time.Time, replan bool, result func(*events.Run) executor.Result,
+	ctx context.Context, job planner.Job, upper time.Time, replan bool, outcome selfmetrics.Outcome,
+	result func(*events.Run) executor.Result,
 ) (before, after events.State, counted int64, lastSuccess float64, err error) {
 	e, err := newEngine(ctx, Options{Config: FileConfig("engine.yaml")}, nil)
 	if err != nil {
@@ -652,6 +695,7 @@ func RecordEvent(
 	}
 	ev := settings.DefaultEvents()
 	e.setEvents(ctx, settings.Settings{Events: &ev}, nil, nil)
+	e.events.Load().pipeline = newEventPipeline(resource.Empty())
 	defer e.teardown()
 	plan := planner.Plan{Jobs: []planner.Job{job}}
 	e.plan.setPlanned(planner.Plan{}, plan)
@@ -663,7 +707,7 @@ func RecordEvent(
 	e.plan.windows.Finish(first, Discard{}, 0, e.stats)
 	before, _ = e.plan.windows.Get(key, job.Fingerprint)
 
-	run := e.plan.windows.Begin(key, job.Event, upper.Add(time.Second), upper.Add(time.Second))
+	run := e.plan.windows.Begin(key, job.Event, upper.Add(10*time.Second), upper.Add(10*time.Second))
 	if replan {
 		e.plan.setPlanned(planner.Plan{}, planner.Plan{})
 		e.plan.setPlanned(planner.Plan{}, plan)
@@ -672,7 +716,7 @@ func RecordEvent(
 	e.recordEvent(ctx, res, e.events.Load())
 
 	after, _ = e.plan.windows.Get(key, job.Fingerprint)
-	if counted, err = runs(ctx, e, "pgotlp_event_runs_total", job, res.Outcome); err != nil {
+	if counted, err = runs(ctx, e, "pgotlp_event_runs_total", job, outcome); err != nil {
 		return before, after, 0, 0, errors.Join(err, e.mp.Shutdown(ctx))
 	}
 	lastSuccess, err = lastValue(ctx, e, "pgotlp_event_last_success_timestamp_seconds", job)

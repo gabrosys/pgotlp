@@ -20,11 +20,11 @@ func DroppedSeries(ctx context.Context) (map[string]int64, error) {
 	}
 	at := time.Now()
 	gauge := queries.Sample{Metric: "shared", Kind: queries.KindGauge, Value: 1}
-	if err := e.store.Put(snapshot.Key{Query: "a", Database: "app"}, "f", []queries.Sample{gauge}, at); err != nil {
+	if err := e.store.Put(snapshot.Key{Query: "a", Database: "app"}, "f", []queries.Sample{gauge}, at, time.Time{}); err != nil {
 		return nil, fmt.Errorf("put a: %w", err)
 	}
 	empty := queries.Sample{Metric: "h", Kind: queries.KindHistogram}
-	if err := e.store.Put(snapshot.Key{Query: "b", Database: "app"}, "f", []queries.Sample{gauge, empty}, at); err != nil {
+	if err := e.store.Put(snapshot.Key{Query: "b", Database: "app"}, "f", []queries.Sample{gauge, empty}, at, time.Time{}); err != nil {
 		return nil, fmt.Errorf("put b: %w", err)
 	}
 
