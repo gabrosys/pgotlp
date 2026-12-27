@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/gabrosys/pgotlp/compare/v0.3.1...v0.4.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* stop old metric values and lost events ([#19](https://github.com/gabrosys/pgotlp/issues/19))
+
+### Bug Fixes
+
+* stop old metric values and lost events ([#19](https://github.com/gabrosys/pgotlp/issues/19)) ([4ed463a](https://github.com/gabrosys/pgotlp/commit/4ed463ad7e9033b35ace9fe7d86ccb9c5657a4a6))
+
 ## [0.3.1](https://github.com/gabrosys/pgotlp/compare/v0.3.0...v0.3.1) (2026-12-27)
 
 
