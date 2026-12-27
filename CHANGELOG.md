@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/gabrosys/pgotlp/compare/v0.3.0...v0.3.1) (2026-12-27)
+
+
+### Performance Improvements
+
+* **pg:** set the limits once per connection ([#17](https://github.com/gabrosys/pgotlp/issues/17)) ([6992a36](https://github.com/gabrosys/pgotlp/commit/6992a364a81af13840b3448ab6c65cc6adf3b4be))
+
 ## [0.3.0](https://github.com/gabrosys/pgotlp/compare/v0.2.4...v0.3.0) (2026-12-26)
 
 
