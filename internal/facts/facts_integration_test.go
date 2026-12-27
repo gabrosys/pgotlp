@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -52,7 +51,7 @@ var _ = Describe("Gather", func() {
 		Expect(err).NotTo(HaveOccurred())
 		defer release()
 
-		f, err := facts.Gather(ctx, conn, pool.Guard())
+		f, err := facts.Gather(ctx, conn)
 		Expect(err).NotTo(HaveOccurred())
 		major, minor, ok := strings.Cut(serverVersion(ctx), ".")
 		Expect(ok).To(BeTrue())
@@ -69,7 +68,7 @@ var _ = Describe("Gather", func() {
 		conn, release, err := pool.AcquireWithin(ctx, "postgres", 0)
 		Expect(err).NotTo(HaveOccurred())
 		defer release()
-		f, err := facts.Gather(ctx, conn, pool.Guard())
+		f, err := facts.Gather(ctx, conn)
 		Expect(err).NotTo(HaveOccurred())
 		return f
 	}
@@ -122,7 +121,7 @@ var _ = Describe("Gather", func() {
 		Expect(err).NotTo(HaveOccurred())
 		defer release()
 
-		f, err := facts.GatherWith(ctx, conn, pool.Guard(), map[string]string{
+		f, err := facts.GatherWith(ctx, conn, map[string]string{
 			"track_io_timing":     "track_io_timing",
 			"track_wal_io_timing": "no_such_setting",
 		})
@@ -131,25 +130,6 @@ var _ = Describe("Gather", func() {
 		Expect(f.Checks).NotTo(HaveKey("track_wal_io_timing"))
 		Expect(f.Checks).To(HaveKey("pg_monitor"))
 		Expect(f.Databases).To(Equal([]string{"app", "postgres"}))
-	})
-
-	It("refuses a superuser session with ErrSuperuser and reports the check", func(ctx SpecContext) {
-		const role = "pgotlp_super_test"
-		DeferCleanup(func(ctx SpecContext) { Expect(server.Exec(ctx, "DROP ROLE IF EXISTS "+role)).To(Succeed()) })
-		Expect(server.Exec(ctx, "CREATE ROLE "+role+" LOGIN SUPERUSER PASSWORD '"+pgtest.MonitorPassword+"'")).To(Succeed())
-
-		cfg := server.MonitorConfig(GinkgoT().TempDir())
-		cfg.User = role
-		pool := pg.NewPool(cfg, 1, nil, 0)
-		DeferCleanup(pool.Close)
-		conn, release, err := pool.AcquireWithin(ctx, "postgres", 0)
-		Expect(err).NotTo(HaveOccurred())
-		defer release()
-
-		f, err := facts.Gather(ctx, conn, pool.Guard())
-		Expect(errors.Is(err, planner.ErrSuperuser)).To(BeTrue(), "%v", err)
-		Expect(f.Checks).To(Equal(map[string]bool{"superuser": true}))
-		Expect(f.Databases).To(BeEmpty())
 	})
 
 	It("returns a wrapped error when the context is cancelled", func(ctx SpecContext) {
@@ -161,45 +141,9 @@ var _ = Describe("Gather", func() {
 
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		_, err = facts.Gather(cancelled, conn, pool.Guard())
+		_, err = facts.Gather(cancelled, conn)
 		Expect(err).To(MatchError(context.Canceled))
 	})
-
-	It("fails the round with the guard's error when the guard fails", func(ctx SpecContext) {
-		pool := pg.NewPool(server.MonitorConfig(GinkgoT().TempDir()), 1, nil, 0)
-		DeferCleanup(pool.Close)
-		conn, release, err := pool.AcquireWithin(ctx, "postgres", 0)
-		Expect(err).NotTo(HaveOccurred())
-		defer release()
-
-		_, err = facts.Gather(ctx, conn, "SELECT pg_catalog.no_such_guard()")
-		Expect(err).To(MatchError(ContainSubstring("set the transaction limits")))
-		var pgErr *pgconn.PgError
-		Expect(errors.As(err, &pgErr)).To(BeTrue(), "error: %v", err)
-		Expect(pgErr.Code).To(Equal("42883"))
-	})
-
-	It("bounds the rollback when the server never sees it", func(ctx SpecContext) {
-		proxy, err := pgtest.StartProxy(ctx, server.Host, server.Port)
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(proxy.Close)
-		cfg := server.MonitorConfig(GinkgoT().TempDir())
-		cfg.Host, cfg.Port = proxy.Host, proxy.Port
-		pool := pg.NewPool(cfg, 1, nil, 0)
-		DeferCleanup(pool.Close)
-		conn, release, err := pool.AcquireWithin(ctx, "postgres", 0)
-		Expect(err).NotTo(HaveOccurred())
-		defer release()
-
-		long, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		start := time.Now()
-		_, err = facts.Gather(long, conn, "SELECT pg_catalog.no_such_guard()")
-		// The 2s rollback bound, then pgx's 2s socket deadline after its cancel request, plus a margin.
-		Expect(time.Since(start)).To(BeNumerically("<", 6*time.Second))
-		Expect(err).To(MatchError(ContainSubstring("set the transaction limits")))
-		Expect(err).To(MatchError(ContainSubstring("roll back transaction")))
-	}, SpecTimeout(20*time.Second))
 
 	// renameBad renames a database from a SQL_ASCII database, whose sessions pass bytes above 127 unchecked
 	// (PostgreSQL 18, "Character Set Support"); the docker exec API cannot carry such a byte in an argument.

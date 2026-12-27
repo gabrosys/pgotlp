@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	// deadlineGrace lets the guard's statement_timeout fire before the context deadline.
+	// deadlineGrace lets statement_timeout fire before the context deadline.
 	deadlineGrace = 2 * time.Second
 	// rollbackTimeout bounds the rollback of an unfinished transaction.
 	rollbackTimeout = 2 * time.Second
@@ -173,15 +173,16 @@ func (e *Executor) run(ctx context.Context, job planner.Job, res *Result, collec
 	if maxWait <= 0 {
 		maxWait = e.limits.QueryTimeout
 	}
-	conn, release, err := e.pool.AcquireShared(ctx, pg.Lane{Database: job.Database, Slow: e.slow}, maxWait)
+	conn, release, err := e.acquire(ctx, job, maxWait)
 	if err != nil {
 		if errors.Is(err, pg.ErrNoSlot) {
 			return false, fmt.Errorf("query %s on database %s could not get a connection within %s: %w",
 				job.Query, job.Database, maxWait, pg.ErrNoSlot)
 		}
-		// A cancelled wait, the backoff after a failed connect and a closed pool lose no connection.
-		res.ConnectionLost = ctx.Err() == nil && !errors.Is(err, pg.ErrBackoff) && !errors.Is(err, pg.ErrPoolClosed)
-		return false, fmt.Errorf("acquire connection to %s: %w", job.Database, err)
+		// A cancelled wait, the backoff after a failed connect, a closed pool and a superuser role lose no connection.
+		res.ConnectionLost = ctx.Err() == nil && !errors.Is(err, pg.ErrBackoff) && !errors.Is(err, pg.ErrPoolClosed) &&
+			!errors.Is(err, planner.ErrSuperuser)
+		return false, err
 	}
 	rctx, cancel := context.WithTimeout(ctx, RunTimeout(e.limits))
 	defer cancel()
@@ -199,9 +200,24 @@ func (e *Executor) run(ctx context.Context, job planner.Job, res *Result, collec
 	return errors.Is(rctx.Err(), context.DeadlineExceeded), err
 }
 
-// inTransaction runs the predicate and the query in one read-only transaction and commits it. The
-// transaction runs under the pool's guard unless the query reads the settings; such a query is bounded
-// by the cancel request the connection sends at the run deadline.
+// acquire gets the connection of one run. A query that reads the settings gets one of its own without the limits; the
+// cancel request the connection sends at the run deadline bounds it.
+func (e *Executor) acquire(ctx context.Context, job planner.Job, maxWait time.Duration) (conn *pgx.Conn, release func(keep bool), err error) {
+	lane := pg.Lane{Database: job.Database, Slow: e.slow}
+	if job.Def.ReadsSettings {
+		var closeConn func()
+		conn, closeConn, err = e.pool.AcquireUnlimited(ctx, lane, maxWait)
+		release = func(bool) { closeConn() }
+	} else {
+		conn, release, err = e.pool.AcquireShared(ctx, lane, maxWait)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("acquire connection to %s: %w", job.Database, err)
+	}
+	return conn, release, nil
+}
+
+// inTransaction runs the predicate and the query in one read-only transaction and commits it.
 func (e *Executor) inTransaction(ctx context.Context, conn *pgx.Conn, job planner.Job, res *Result, collect collectFunc) (err error) {
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -220,19 +236,6 @@ func (e *Executor) inTransaction(ctx context.Context, conn *pgx.Conn, job planne
 			err = errors.Join(err, fmt.Errorf("roll back: %w", rbErr))
 		}
 	}()
-
-	var superuser bool
-	if job.Def.ReadsSettings {
-		err = tx.QueryRow(ctx, pg.SuperuserSQL).Scan(&superuser)
-		if err != nil {
-			return fmt.Errorf("read rolsuper of the session role: %w", err)
-		}
-	} else if superuser, err = pg.ApplyGuard(ctx, tx, e.pool.Guard()); err != nil {
-		return fmt.Errorf("query transaction: %w", err)
-	}
-	if superuser {
-		return planner.ErrSuperuser
-	}
 
 	if job.Def.Predicate != "" {
 		collect, err := predicate(ctx, tx, job.Def.Predicate)

@@ -70,11 +70,17 @@ func eventJob() (planner.Job, *events.Windows) {
 // sessions returns how many sessions of the library the server has.
 func sessions(ctx context.Context) int {
 	GinkgoHelper()
+	return sessionsRunning(ctx, "%")
+}
+
+// sessionsRunning counts those whose newest statement is like query.
+func sessionsRunning(ctx context.Context, query string) int {
+	GinkgoHelper()
 	conn, err := server.PlainConn(ctx, "postgres")
 	Expect(err).NotTo(HaveOccurred())
 	defer func() { Expect(conn.Close(ctx)).To(Succeed()) }()
 	var n int
-	Expect(conn.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'pgotlp'").Scan(&n)).To(Succeed())
+	Expect(conn.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'pgotlp' AND query LIKE $1", query).Scan(&n)).To(Succeed())
 	return n
 }
 
@@ -216,7 +222,7 @@ var _ = Describe("Executor", func() {
 			defer GinkgoRecover()
 			done <- e.Run(ctx, jobOn("app", "SELECT 1 AS value FROM pg_sleep(1)"))
 		}()
-		Eventually(func() int { return sessions(ctx) }).WithTimeout(5 * time.Second).Should(Equal(1))
+		Eventually(func() int { return sessionsRunning(ctx, "%pg_sleep%") }).WithTimeout(5 * time.Second).Should(Equal(1))
 
 		e.Close()
 		_, err := e.Facts(ctx)

@@ -191,16 +191,13 @@ func (s *fakeServer) execute(b *pgproto3.Backend, p portal) {
 }
 
 var _ = Describe("Run through the public packages", func() {
-	It("runs one query in a read-only transaction under the guard and returns its samples", func(ctx SpecContext) {
+	It("sends the role check once and each query in a read-only transaction of its own, and returns the samples", func(ctx SpecContext) {
 		const sql = "SELECT datname, xact_commit FROM pg_stat_database"
 		cfg := pg.Config{Host: "127.0.0.1", User: "monitor", QueryTimeout: time.Second, LockTimeout: time.Second}
-		guard := result{rows: [][]any{{"", "", "", "", "", false}}}
-		for _, name := range []string{"a", "b", "c", "d", "e"} {
-			guard.columns = append(guard.columns, column{name, pgtype.TextOID})
-		}
-		guard.columns = append(guard.columns, column{"rolsuper", pgtype.BoolOID})
+		const role = "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user"
+		const reset = "RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all()"
 		server := startFake(ctx, map[string]result{
-			pg.GuardSQL(cfg): guard,
+			role: {columns: []column{{"rolsuper", pgtype.BoolOID}}, rows: [][]any{{false}}},
 			sql: {
 				columns: []column{{"datname", pgtype.TextOID}, {"xact_commit", pgtype.Int8OID}},
 				rows:    [][]any{{"app", int64(7)}},
@@ -219,18 +216,21 @@ var _ = Describe("Run through the public packages", func() {
 		Expect(def.Disabled).To(BeEmpty())
 		limits := settings.Limits{QueryTimeout: time.Second, LockTimeout: time.Second, MaxRowsPerQuery: 10, MaxSeriesPerQuery: 10}
 		pool := pg.NewPool(cfg, 1, nil, 0)
+		pool.SetMaxIdle(time.Minute)
 		DeferCleanup(pool.Close)
+		exec := executor.New(pool, limits)
 
-		res := executor.New(pool, limits).Run(ctx, planner.Job{
-			Query: def.Key, Database: "app", Fingerprint: def.Fingerprint, Def: &def,
-		})
-
-		Expect(res.Err).NotTo(HaveOccurred())
-		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeOK))
-		Expect(res.Samples).To(Equal([]queries.Sample{{
-			Metric: "pg_stat_database_xact_commit", Description: "Commits", Kind: queries.KindCounter,
-			Labels: []queries.Label{{Key: "datname", Value: "app"}}, Value: 7,
-		}}))
-		Expect(server.statements()).To(Equal([]string{"begin read only", pg.GuardSQL(cfg), sql, "commit"}))
+		for range 2 {
+			res := exec.Run(ctx, planner.Job{Query: def.Key, Database: "app", Fingerprint: def.Fingerprint, Def: &def})
+			Expect(res.Err).NotTo(HaveOccurred())
+			Expect(res.Outcome).To(Equal(selfmetrics.OutcomeOK))
+			Expect(res.Samples).To(Equal([]queries.Sample{{
+				Metric: "pg_stat_database_xact_commit", Description: "Commits", Kind: queries.KindCounter,
+				Labels: []queries.Label{{Key: "datname", Value: "app"}}, Value: 7,
+			}}))
+		}
+		Expect(server.statements()).To(Equal([]string{
+			role, "begin read only", sql, "commit", reset, "begin read only", sql, "commit",
+		}))
 	})
 })

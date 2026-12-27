@@ -626,7 +626,7 @@ var _ = Describe("Run on a database it monitors", func() {
 var _ = Describe("Run when reading the facts panics", func() {
 	It("frees its connection slot, so the next rounds connect", func(SpecContext) {
 		var panics atomic.Int32
-		DeferCleanup(engine.SetReadFacts(func(context.Context, *pgx.Conn, string) (planner.Facts, error) {
+		DeferCleanup(engine.SetReadFacts(func(context.Context, *pgx.Conn) (planner.Facts, error) {
 			panics.Add(1)
 			panic("facts reader broke")
 		}))
@@ -732,7 +732,7 @@ func realFacts(ctx context.Context, dir string) (planner.Facts, error) {
 	if err != nil {
 		return planner.Facts{}, fmt.Errorf("connect: %w", err)
 	}
-	facts, err := facts.Gather(ctx, conn, pg.GuardSQL(cfg))
+	facts, err := facts.Gather(ctx, conn)
 	if cerr := conn.Close(context.WithoutCancel(ctx)); cerr != nil {
 		err = errors.Join(err, fmt.Errorf("close: %w", cerr))
 	}

@@ -1148,14 +1148,14 @@ func (e *engine) gatherFacts(ctx context.Context, s settings.Settings) (planner.
 	// factsWait and earlyFactsGap already space the rounds, so they skip the pool's backoff.
 	conn, release, err := e.runner.pool.AcquireNow(ctx, s.Postgres.Database)
 	if err != nil {
-		return planner.Facts{}, fmt.Errorf("acquire a connection: %w", err)
+		return facts.Unconnected(err), fmt.Errorf("acquire a connection: %w", err)
 	}
 	defer release() // also when readFacts panics: the caller recovers it
-	facts, err := readFacts(ctx, conn, e.runner.pool.Guard())
+	f, err := readFacts(ctx, conn)
 	if err != nil {
-		return facts, fmt.Errorf("gather facts: %w", err)
+		return f, fmt.Errorf("gather facts: %w", err)
 	}
-	return facts, nil
+	return f, nil
 }
 
 // factsWait is the wait before the next facts round after failures consecutive failed ones:

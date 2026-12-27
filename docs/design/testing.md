@@ -29,7 +29,7 @@ Build tag `integration`, run by `make test-integration`. `test/pgtest` starts th
 - `application_name` `pgotlp` on every engine session in `pg_stat_activity`;
 - event queries: the window bounds on a first and a later run, a failed run that keeps `lower`, the overlap set that skips a re-read row, each row and byte cap, each drop reason and the type of every body value of [events.md](events.md#the-record);
 - the connection pool: a release closes the connection and returns once its backend has exited; a connection released mid-statement is closed and frees its slot; the pool stays within a role connection limit equal to `maxConnections` (`internal/pg/pool_integration_test.go`);
-- shared connections: a batch runs on one connection; a setting, a role and an advisory lock that one query leaves are gone in the next; `DROP DATABASE` succeeds while queries of that database run without a pause; a query that runs into its timeout doesn't hold back a query of 1 s;
+- shared connections: a batch runs on one connection; a setting, a role and an advisory lock that one query leaves are gone in the next; a limit that one query switches off holds for the next; a query that reads `pg_settings` sees the server's values; `DROP DATABASE` succeeds while queries of that database run without a pause; a query that runs into its timeout doesn't hold back a query of 1 s;
 - the server log: `test/pgtest` starts PostgreSQL with `logging_collector=on`, `log_destination=jsonlog` and `log_directory` on a directory the test reads; an entry of each rule key reaches `test/otlptest`, and a rotation (`pg_rotate_logfile()`) loses no entry;
 - `example_test.go`: `engine.FileConfig` and `engine.Run` against `test/pgtest` and `test/otlptest`, until one metric is received.
 

@@ -4,6 +4,7 @@ package executor_test
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -73,11 +74,35 @@ var _ = Describe("Executor on a shared connection", func() {
 			Entry("an error", jobFor("SELECT 'a' AS datname, 1/0 AS value"), selfmetrics.OutcomeError),
 			Entry("a timeout", jobFor("SELECT 'a' AS datname, 1 AS value FROM pg_sleep(5)"), selfmetrics.OutcomeTimeout),
 			Entry("a row cap", jobFor("SELECT g::text AS datname, g AS value FROM generate_series(1, 100) g"), selfmetrics.OutcomeCapped),
-			Entry("a panic", planner.Job{Query: "broken", Database: "postgres"}, selfmetrics.OutcomeError),
 		)
+
+		It("runs the next query on another backend after a panic", func(ctx SpecContext) {
+			first := pid(ctx, exec)
+			Expect(brokenRun(ctx, exec).Err).To(MatchError(ContainSubstring("panic")))
+			Expect(pid(ctx, exec)).NotTo(Equal(first))
+		})
 	})
 
-	Describe("shared connection guards", func() {
+	Describe("limits of a shared connection", func() {
+		It("aren't seen by a query of pg_settings, which leaves the connection to the queries before and after it", func(ctx SpecContext) {
+			plain, err := server.PlainConn(ctx, "postgres")
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func(ctx SpecContext) { Expect(plain.Close(ctx)).To(Succeed()) })
+			const sql = "SELECT pg_backend_pid()::text AS datname, setting::float8 AS value FROM pg_settings WHERE name = 'statement_timeout'"
+			var self string
+			var want float64
+			Expect(plain.QueryRow(ctx, sql).Scan(&self, &want)).To(Succeed())
+			Expect(want).NotTo(Equal(float64(l.QueryTimeout.Milliseconds())))
+
+			first := pid(ctx, exec)
+			res := exec.Run(ctx, definedJob(sql))
+			Expect(res.Outcome).To(Equal(selfmetrics.OutcomeOK), "error: %v", res.Err)
+			Expect(res.Samples).To(HaveLen(1))
+			Expect(res.Samples[0].Value).To(Equal(want))
+			Expect(res.Samples[0].Labels[0].Value).NotTo(Equal(strconv.Itoa(int(first))))
+			Expect(pid(ctx, exec)).To(Equal(first))
+		})
+
 		It("runs the second query read-only", func(ctx SpecContext) {
 			DeferCleanup(func(ctx SpecContext) {
 				Expect(server.Exec(ctx, "DROP SEQUENCE IF EXISTS public.shared_seq")).To(Succeed())
@@ -103,7 +128,7 @@ var _ = Describe("Executor on a shared connection", func() {
 			Expect(time.Since(start)).To(BeNumerically("<", l.QueryTimeout+time.Second))
 		})
 
-		It("refuses the second query when the role became a superuser in between", func(ctx SpecContext) {
+		It("refuses the first query of the next connection when the role became a superuser in between", func(ctx SpecContext) {
 			const role = "pgotlp_shared_super"
 			DeferCleanup(func(ctx SpecContext) { Expect(server.Exec(ctx, "DROP ROLE IF EXISTS "+role)).To(Succeed()) })
 			Expect(server.Exec(ctx, "CREATE ROLE "+role+" LOGIN PASSWORD '"+pgtest.MonitorPassword+"'")).To(Succeed())
@@ -113,6 +138,7 @@ var _ = Describe("Executor on a shared connection", func() {
 			DeferCleanup(pool.Close)
 			e := newExecutor(pool, l)
 			pid(ctx, e)
+			pool.CloseIdle(ctx, pg.Lane{Database: "postgres"})
 
 			Expect(server.Exec(ctx, "ALTER ROLE "+role+" SUPERUSER")).To(Succeed())
 			res := e.Run(ctx, jobFor("SELECT 'a' AS datname, 1/0 AS value"))

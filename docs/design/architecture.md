@@ -137,12 +137,13 @@ The role needs `pg_monitor` and nothing more. The library refuses to run queries
 
 Startup and transaction settings (`internal/pg/config.go`):
 
-- The startup packet sets `search_path=pg_catalog, public, pg_temp`, `standard_conforming_strings=on` and `application_name=pgotlp`.
+- The startup packet sets `search_path=pg_catalog, public, pg_temp`, `standard_conforming_strings=on` and `application_name=pgotlp`, and the limits: `statement_timeout` to the query timeout, `lock_timeout` to `limits.lockTimeout`, `idle_in_transaction_session_timeout` to twice the query timeout, `jit=off` and `max_parallel_workers_per_gather=0`. `RESET ALL` returns to these values, so a limit that one query changes holds again for the next.
+- After each connect the library reads `rolsuper` of the session role, once for the connection.
 - The connection string sets every key that pgx would otherwise take from a `PG*` environment variable or from `$HOME` (`passfile`, `sslrootcert`, `options` and the rest), and the engine replaces the runtime parameters with its own, so the process environment changes no connection.
 - One limit: pgx has no switch for `PGSERVICE`. When it is set, pgx reads the service it names, and the connection string overrides every key that service sets. If pgx can't read that service, every connect fails with an error that names `PGSERVICE`.
 - `postgres.sslMode` takes the libpq values and defaults to `disable`. `verify-ca` and `verify-full` check the server against the system roots; the library sets no client certificate.
-- Every run and every facts round opens a read-only transaction. Its first statement sets, for that transaction only, `statement_timeout` to the query timeout, `lock_timeout` to `limits.lockTimeout`, `idle_in_transaction_session_timeout` to twice the query timeout, `jit=off` and `max_parallel_workers_per_gather=0`, and reads `rolsuper` of the session role. Nothing is set on the session, so `pg_settings` shows the server's values.
-- A query that reads `pg_settings` or `pg_show_all_settings` skips those limits, runs after a bare `rolsuper` check, and is bounded by the cancel request the connection sends at the run deadline (`executor/executor.go`, `queries/define.go`).
+- Every run and every facts round opens a read-only transaction.
+- A query that reads `pg_settings` or `pg_show_all_settings` gets a connection of its own for each run, without the limits, so it sees the server's values. The cancel request the connection sends at the run deadline bounds it (`internal/executor/executor.go`, `queries/define.go`).
 - At a context's end the connection sends a cancel request, and closes the socket 2 s later if the statement hasn't ended.
 - Parse errors leave out the connection string, because pgx keeps the password in it.
 

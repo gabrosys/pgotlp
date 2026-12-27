@@ -91,8 +91,8 @@ type Definition struct {
 	Fingerprint     string            // hex sha256 over Namespace, SQL, Predicate, PrimaryOnly and Columns
 	Warnings        []string
 	Disabled        string // non-empty: never planned, with this reason
-	// ReadsSettings: the SQL or the predicate names pg_settings or pg_show_all_settings, so the run skips
-	// the per-transaction limits and pg_settings shows the server's values.
+	// ReadsSettings: the SQL or the predicate names pg_settings or pg_show_all_settings, so the run gets a
+	// connection without the limits and pg_settings shows the server's values.
 	ReadsSettings bool
 
 	columnOrder []string // the keys of Columns sorted, computed once by Define for RowSamples

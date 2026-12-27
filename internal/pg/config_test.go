@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,32 +14,6 @@ import (
 	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/settings"
 )
-
-var _ = Describe("GuardSQL", func() {
-	It("sets the five limits for the current transaction only", func() {
-		sql := pg.GuardSQL(pg.Config{QueryTimeout: 3 * time.Second, LockTimeout: time.Second})
-
-		Expect(sql).To(HavePrefix("SELECT "))
-		for _, call := range []string{
-			"pg_catalog.set_config('statement_timeout', '3000', true)",
-			"pg_catalog.set_config('lock_timeout', '1000', true)",
-			"pg_catalog.set_config('idle_in_transaction_session_timeout', '6000', true)",
-			"pg_catalog.set_config('jit', 'off', true)",
-			"pg_catalog.set_config('max_parallel_workers_per_gather', '0', true)",
-		} {
-			Expect(sql).To(ContainSubstring(call))
-		}
-		Expect(strings.Count(sql, "set_config(")).To(Equal(5))
-	})
-
-	It("also reads rolsuper of the session role in the same SELECT", func() {
-		sql := pg.GuardSQL(pg.Config{QueryTimeout: 3 * time.Second, LockTimeout: time.Second})
-
-		Expect(strings.Count(sql, "SELECT ")).To(Equal(2))
-		Expect(sql).To(HaveSuffix("(" + pg.SuperuserSQL + ")"))
-		Expect(pg.SuperuserSQL).To(Equal("SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user"))
-	})
-})
 
 var _ = Describe("FromSettings", func() {
 	It("maps the connection settings, the timeouts and the read function", func() {
@@ -111,6 +84,12 @@ var _ = Describe("ConnConfig", func() {
 			"application_name":            "pgotlp",
 			"search_path":                 "pg_catalog, public, pg_temp",
 			"standard_conforming_strings": "on",
+
+			"statement_timeout":                   "30000",
+			"lock_timeout":                        "2000",
+			"idle_in_transaction_session_timeout": "60000",
+			"jit":                                 "off",
+			"max_parallel_workers_per_gather":     "0",
 		}))
 	})
 
@@ -209,6 +188,12 @@ var _ = Describe("ConnConfig", func() {
 			"application_name":            "pgotlp",
 			"search_path":                 "pg_catalog, public, pg_temp",
 			"standard_conforming_strings": "on",
+
+			"statement_timeout":                   "30000",
+			"lock_timeout":                        "2000",
+			"idle_in_transaction_session_timeout": "60000",
+			"jit":                                 "off",
+			"max_parallel_workers_per_gather":     "0",
 		}))
 	})
 

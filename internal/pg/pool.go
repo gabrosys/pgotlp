@@ -16,6 +16,7 @@ import (
 
 	"github.com/gabrosys/pgotlp/internal/clock"
 	"github.com/gabrosys/pgotlp/internal/logctx"
+	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/safe"
 )
 
@@ -31,22 +32,24 @@ const (
 	resetTimeout  = 2 * time.Second
 	// resetSQL clears what a query can leave on a session. RESET ALL keeps the role, and RESET SESSION AUTHORIZATION resets it.
 	resetSQL = "RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all()"
+	// superuserSQL asks for session_user, since the settings of a superuser can switch current_user to another role.
+	superuserSQL = "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user"
 )
 
 // ErrPoolClosed is returned by every acquire once the pool is closed.
 var ErrPoolClosed = errors.New("connection pool is closed")
 
-// ErrConnect is what every failed connect wraps, and ErrBackoff after one.
+// ErrConnect is what every failed connect wraps, and ErrBackoff after one. A connection whose superuser check fails is
+// a failed connect; one of a superuser gives planner.ErrSuperuser instead.
 var ErrConnect = errors.New("cannot connect")
 
-// ErrNoSlot is returned by AcquireWithin and AcquireShared when no slot came free within maxWait.
+// ErrNoSlot is returned by every acquire with a maxWait when no slot came free within maxWait.
 var ErrNoSlot = errors.New("no connection slot")
 
 // Pool hands out connections to databases of one server, with at most maxConns open in total. A release closes the
 // connection, except that AcquireShared's can keep one idle per lane for up to 100 ms.
 type Pool struct {
 	cfg        Config
-	guard      string
 	maxConns   int
 	maxBackoff time.Duration
 	maxIdle    time.Duration // maxSharedIdle outside tests
@@ -98,7 +101,6 @@ type backoff struct {
 func NewPool(c Config, maxConns int, log *slog.Logger, maxBackoff time.Duration) *Pool {
 	p := &Pool{
 		cfg:        c,
-		guard:      GuardSQL(c),
 		maxConns:   max(1, maxConns),
 		maxBackoff: defaultMaxBackoff,
 		maxIdle:    maxSharedIdle,
@@ -116,9 +118,6 @@ func NewPool(c Config, maxConns int, log *slog.Logger, maxBackoff time.Duration)
 // SetMaxIdle replaces the 100 ms a kept connection stays idle, for tests that a slow machine must not disturb. Call it
 // before the first acquire.
 func (p *Pool) SetMaxIdle(d time.Duration) { p.maxIdle = d }
-
-// Guard returns GuardSQL of the pool's Config, to run after each BEGIN.
-func (p *Pool) Guard() string { return p.guard }
 
 // AcquireWithin dials a connection to database. At the cap it waits at most maxWait for a slot (0 or less:
 // no limit) and then returns ErrNoSlot. After a failed connect it returns ErrBackoff until 1s, 2s, 4s ... up
@@ -157,6 +156,24 @@ func (p *Pool) AcquireShared(ctx context.Context, l Lane, maxWait time.Duration)
 	}, nil
 }
 
+// AcquireUnlimited is AcquireShared, except that it always dials, without the limits of the Config, so that pg_settings
+// shows the server's values. release closes the connection.
+func (p *Pool) AcquireUnlimited(ctx context.Context, l Lane, maxWait time.Duration) (conn *pgx.Conn, release func(), err error) {
+	s, err := p.acquire(ctx, l.Database, acquireOptions{unlimited: true, slow: l.Slow, backoff: true, maxWait: maxWait})
+	if err != nil {
+		return nil, nil, err
+	}
+	var once sync.Once
+	return s.conn, func() {
+		once.Do(func() {
+			if l.Slow {
+				defer p.freeSlow()
+			}
+			s.close()
+		})
+	}, nil
+}
+
 // CloseIdle closes the idle connection of l, if there is one, and frees its slot.
 func (p *Pool) CloseIdle(ctx context.Context, l Lane) {
 	p.mu.Lock()
@@ -178,10 +195,11 @@ func (p *Pool) AcquireNow(ctx context.Context, database string) (*pgx.Conn, func
 }
 
 type acquireOptions struct {
-	shared  bool          // take the lane's idle connection
-	slow    bool          // count as a slow lane
-	backoff bool          // fail while the database waits before the next connect
-	maxWait time.Duration // for a slot; 0 or less: no limit
+	shared    bool          // take the lane's idle connection
+	unlimited bool          // connect without the limits
+	slow      bool          // count as a slow lane
+	backoff   bool          // fail while the database waits before the next connect
+	maxWait   time.Duration // for a slot; 0 or less: no limit
 }
 
 func (p *Pool) acquire(ctx context.Context, database string, o acquireOptions) (s session, err error) {
@@ -214,7 +232,7 @@ func (p *Pool) acquire(ctx context.Context, database string, o acquireOptions) (
 				if err := reset(ctx, s.conn); err != nil {
 					p.log.Debug("reset connection", "database", database, "error", err.Error())
 					p.closeConn(ctx, s.conn, database)
-					return p.dial(ctx, database)
+					return p.dial(ctx, database, o.unlimited)
 				}
 				return s, nil
 			}
@@ -229,13 +247,16 @@ func (p *Pool) acquire(ctx context.Context, database string, o acquireOptions) (
 		if p.total < p.maxConns {
 			p.total++
 			p.mu.Unlock()
-			return p.dial(ctx, database)
+			return p.dial(ctx, database, o.unlimited)
 		}
 		for other := range p.idle {
+			if other == (Lane{database, o.slow}) && len(p.idle) > 1 { // the lane's next run needs it
+				continue
+			}
 			s, _ := p.takeIdleLocked(other)
 			p.mu.Unlock()
 			p.closeConn(ctx, s.conn, other.Database)
-			return p.dial(ctx, database)
+			return p.dial(ctx, database, o.unlimited)
 		}
 		if err := p.waitLocked(ctx, &p.waiting, giveUp); err != nil {
 			return session{}, err
@@ -349,7 +370,7 @@ func (p *Pool) takeIdleLocked(l Lane) (session, bool) {
 }
 
 // dial opens a connection in a slot acquire has taken.
-func (p *Pool) dial(ctx context.Context, database string) (session, error) {
+func (p *Pool) dial(ctx context.Context, database string, unlimited bool) (session, error) {
 	returned := false
 	defer func() {
 		if !returned { // the caller's ReadFile panicked
@@ -359,7 +380,7 @@ func (p *Pool) dial(ctx context.Context, database string) (session, error) {
 			p.mu.Unlock()
 		}
 	}()
-	conn, err := p.connect(ctx, database)
+	conn, superuser, err := p.connect(ctx, database, unlimited)
 	returned = true
 	if err != nil {
 		// ConnectError.Config holds the password; keep only the cause.
@@ -396,19 +417,36 @@ func (p *Pool) dial(ctx context.Context, database string) (session, error) {
 		p.release(ctx, conn, database)
 		return session{}, ErrPoolClosed
 	}
+	if superuser {
+		p.release(ctx, conn, database)
+		return session{}, planner.ErrSuperuser
+	}
 	return session{conn: conn, opened: clock.Now(), close: p.closer(ctx, conn, database)}, nil
 }
 
-func (p *Pool) connect(ctx context.Context, database string) (*pgx.Conn, error) {
+// connect opens a connection and reports whether its session role is a superuser.
+func (p *Pool) connect(ctx context.Context, database string, unlimited bool) (conn *pgx.Conn, superuser bool, err error) {
 	cc, err := ConnConfig(p.cfg, database)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	conn, err := pgx.ConnectConfig(ctx, cc)
+	if unlimited {
+		for name := range limitParams(p.cfg) {
+			delete(cc.RuntimeParams, name)
+		}
+	}
+	conn, err = pgx.ConnectConfig(ctx, cc)
 	if err != nil {
-		return nil, fmt.Errorf("dial: %w", err)
+		return nil, false, fmt.Errorf("dial: %w", err)
 	}
-	return conn, nil
+	// pgx's connect timeout is over by now.
+	checkCtx, cancel := context.WithTimeout(ctx, cc.ConnectTimeout)
+	defer cancel()
+	if err := conn.QueryRow(checkCtx, superuserSQL, pgx.QueryExecModeExec).Scan(&superuser); err != nil {
+		p.closeConn(ctx, conn, database)
+		return nil, false, fmt.Errorf("read rolsuper of the session role: %w", err)
+	}
+	return conn, superuser, nil
 }
 
 // BackoffDelay is 1s doubled once per failure before the current one, capped at maxBackoff.
