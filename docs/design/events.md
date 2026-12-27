@@ -26,35 +26,50 @@ Each run of a query on a database reads the half-open window `[lower, upper)` (`
 
 | Bound | Value |
 |---|---|
-| `upper` | The server's `now()` in the run's transaction |
-| `lower`, after a successful run | That run's `upper` minus `tolerance` |
+| `upper` | The server's `now()` in the run's transaction, or an earlier time after a window that was too long for one run ([Rows left behind](#rows-left-behind)) |
+| `lower`, after a run that finished its window | That run's `upper` minus `tolerance` |
 | `lower`, on the first run | `upper` minus `interval` minus `tolerance` |
 
 A first run is the first run of the query on that database after the engine starts, after its definition changes, or after the plan drops and adds it again, for example when a promotion moves a primary-only query. The window state lives in memory only. Cost: rows written while no engine runs the query are lost when the gap is longer than `interval` + `tolerance`.
 
-A failed, timed-out, skipped or refused run leaves `lower` where it was, so the next run covers the missed window too. A plan rebuild that keeps the query's definition keeps its window state, as it keeps the snapshot entry of an unchanged metric query ([configuration.md](configuration.md#hot-reload)).
+A run that doesn't finish its window leaves `lower` where it was, so the next run covers the missed window too. That holds for a failed, timed-out, skipped or refused run, for one that hits a cap, and for one whose records don't fit in the queue. A plan rebuild that keeps the query's definition keeps its window state, as it keeps the snapshot entry of an unchanged metric query ([configuration.md](configuration.md#hot-reload)).
 
 The tolerance exists because a row can become visible after a run has read its window: a row stamped with its transaction's start time and committed later, clock skew between the writer and this server, and replication lag on a standby all do that. The right value is the longest of those delays for the table, so the field has no default.
 
+## Rows left behind
+
+The rows a run leaves behind are still in the database, so later runs send them (`events/window.go`):
+
+- A capped run sends the rows it read and keeps their hashes. The next run reads the same window up to the new `now()`, skips those rows and sends the next ones. The rows it skips don't count towards `maxRowsPerRun`.
+- A run whose records don't fit in the queue sends nothing. During an outage of the collector the queue fills up, and the rows after that wait in the database.
+- A capped run whose hashes don't fit under `maxOverlapHashes` sends nothing, and the next run reads half the time span: `upper` is then the start of the unread span plus half its length. A timed-out run halves the span too, but not below one `interval`. A run that finishes such a shorter window doubles the span for the next one, until `upper` is `now()` again.
+
+A run that leaves rows behind counts as `capped`: it hit a cap, its records didn't fit in the queue, or its `upper` was earlier than `now()`. `pgotlp_event_last_success_timestamp_seconds` therefore stands still until the query has caught up.
+
+Cost: after a burst or an outage the events arrive late, and the query reads a longer window until it has caught up. A table that gets more rows in an `interval` than one run sends, or more in an `events.exportInterval` than the queue holds, falls further behind for as long as that lasts. A higher limit or a shorter interval makes up for it.
+
+A run moves `lower` on although it left rows behind in two cases, and those rows are lost:
+
+- one instant of event time holds more rows than `maxOverlapHashes` leaves room for, so the window can't get shorter;
+- a capped run read only rows outside its window, because the SQL ignores `$1` or `$2`.
+
 ## Duplicates
 
-Consecutive windows overlap by `tolerance`, so a row in the overlap is read twice. For each query and database the engine keeps the hashes of the rows it read whose event time falls in `[upper − tolerance, upper)` of the last successful run, and skips a row whose hash it holds. A row's hash covers every column name and value, so two rows with the same values in every column count as one event.
+Consecutive windows overlap by `tolerance`, so a row in the overlap is read twice. For each query and database the engine keeps the hashes of the rows it read whose event time isn't before `upper − tolerance` of the last finished window, and skips a row whose hash it holds. After a capped run that includes every row it read. A row's hash covers every column name and value, so two rows with the same values in every column count as one event.
 
-The set holds at most `maxRowsPerRun` hashes, because it holds only rows of one run. All sets together hold at most `maxOverlapHashes`. A run that would pass it keeps no hashes for its overlap, so the next run can send those rows again, and counts them in `pgotlp_event_overlap_unkept_total`. A hash is 64 bits from Go's `hash/maphash`, seeded per process, so a run of 10000 rows against a full set of 10000 hashes drops a distinct row as a duplicate with a chance of about 5 in 10^12 (10^8 pairs over 2^64). The sets are lost with the window state, so a first run can send again the rows the previous process sent in its last overlap.
+All sets together hold at most `maxOverlapHashes`. A run that finishes its window and would pass it keeps the hashes that fit. The next run can send the other rows again, and `pgotlp_event_overlap_unkept_total` counts them. A query that is catching up takes room from the others. A hash is 64 bits from Go's `hash/maphash`, seeded per process, so a run of 10000 rows against a full set of 10000 hashes drops a distinct row as a duplicate with a chance of about 5 in 10^12 (10^8 pairs over 2^64). The sets are lost with the window state, so a first run can send again the rows the previous process sent in its last overlap.
 
 ## Bounds
 
 | Limit | Default | Range | Effect |
 |---|---|---|---|
 | `maxRowsPerRun` | 10000 | 1 to 100000 | A run that reads more rows cancels its statement, sends the rows read so far, and counts the run as `capped` |
-| `maxBytesPerRun` | 1 MiB | 64 KiB to 16 MiB | The same, on the sum of the record sizes |
-| `maxRecordBytes` | 64 KiB | 1 KiB to `maxBytesPerRun` | A record with a larger body size, or a record larger than `maxBytesPerRun`, is dropped and counted as `too_large` |
-| `maxQueuedBytes` | 4 MiB | 64 KiB to 64 MiB | A run whose records don't fit in the queue is dropped whole and counted as `queue_full` |
+| `maxBytesPerRun` | 4 MiB | 64 KiB to 16 MiB | The same, on the sum of the record sizes. A `maxQueuedBytes` below it counts instead, so the records of one run always fit in an empty queue |
+| `maxRecordBytes` | 64 KiB | 1 KiB to `maxBytesPerRun` | A record with a larger body size, or a record larger than one run may hold, is dropped and counted as `too_large` |
+| `maxQueuedBytes` | 16 MiB | 64 KiB to 64 MiB | A run whose records don't fit in the queue queues none of them and leaves its window for the next run |
 | `maxOverlapHashes` | 50000 | 0 to 1000000 | The hashes all overlap sets hold together ([Duplicates](#duplicates)) |
 
 A record's body size is the length of its body's JSON encoding. A record's size is its body size, plus a fixed cost per record and per value (each map entry and list element, nested ones included), plus the bytes Go's allocator adds when it rounds up each text and bytes value and each nested map key (`events/size.go`). The size covers the memory the record holds; `maxBytesPerRun`, `maxQueuedBytes` and `pgotlp_event_queue_bytes` count it. `maxQueuedBytes` and `pgotlp_event_queue_bytes` also count the queue's unused slots.
-
-A capped run still advances `lower` to its `upper`. Cost: a window over a cap, for example after a long outage, loses its rows past the cap, in the order the query returned them. A capped run that kept `lower` would read the same window, and hit the same cap, on every run.
 
 A run buffers its records and puts them in the queue only once it has ended without error: its statement read every row and its transaction committed, or the run was capped, which cancels its statement and aborts its transaction. A run that fails halfway sends nothing and leaves its window for the next run. Events hold at most `maxQueuedBytes`, plus twice `maxBytesPerRun` for each run in flight (its records and, while it queues them, their copies), plus the `maxOverlapHashes` hashes. At most `postgres.maxConnections` runs are in flight.
 
@@ -65,7 +80,7 @@ A row is dropped and counted when it can't become a record:
 | `outside_window` | Its event time is NULL or outside `[lower, upper)` |
 | `conversion` | A value can't be converted, or a text value isn't valid UTF-8 |
 | `duplicate` | Its hash is in the overlap set |
-| `too_large` | Its body size is larger than `maxRecordBytes`, or its size is larger than `maxBytesPerRun` |
+| `too_large` | Its body size is larger than `maxRecordBytes`, or its size is larger than `maxBytesPerRun` or `maxQueuedBytes` |
 
 A result with two columns of the same name fails the run with outcome `error`, because a body can hold each key once.
 
@@ -125,10 +140,10 @@ Event queries files load, reload and report their outcomes like queries files: t
 
 | Metric | Attributes | Meaning |
 |---|---|---|
-| `pgotlp_event_runs_total` | query, database, outcome | Runs, with the outcomes of metric query runs |
-| `pgotlp_event_last_success_timestamp_seconds` | query, database | Time of the last successful run |
+| `pgotlp_event_runs_total` | query, database, outcome | Runs, with the outcomes of metric query runs. `capped` counts a run that left rows for the next one ([Rows left behind](#rows-left-behind)) |
+| `pgotlp_event_last_success_timestamp_seconds` | query, database | Time of the last run that read everything up to `now()` |
 | `pgotlp_event_records_total` | query, database | Records put in the queue |
-| `pgotlp_event_records_dropped_total` | query, database, reason | Rows and records dropped: the row reasons above, `queue_full`, and `export` for records an export dropped. A capped run shows as outcome `capped` of the runs, because its statement is cancelled before the rows past the cap are counted |
+| `pgotlp_event_records_dropped_total` | query, database, reason | Rows and records dropped: the row reasons above, and `export` for records an export dropped. A run that sends nothing because its records or its hashes don't fit counts no row |
 | `pgotlp_event_queue_bytes` | | Bytes in the queue |
 | `pgotlp_event_overlap_unkept_total` | query, database | Overlap rows whose hash wasn't kept because the sets were full |
 | `otel.sdk.exporter.log.exported` | `error.type` when failed, component and server attributes | Records the collector accepted or rejected |
