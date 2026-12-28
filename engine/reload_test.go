@@ -106,7 +106,7 @@ var _ = Describe("Planning", func() {
 })
 
 var _ = Describe("Event planning", func() {
-	It("event window state", func() {
+	It("keeps an event window across a rebuild that leaves its definition, and starts it again when its query, tolerance, interval or name changes", func() {
 		var (
 			standby atomic.Bool
 			windows atomic.Pointer[events.Windows]

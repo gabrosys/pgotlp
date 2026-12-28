@@ -927,6 +927,22 @@ var _ = Describe("An engine on an in-memory Config", func() {
 			"/mem/other.yaml", "/mem/pw", "/mem/headers", "/mem/ca.pem", "/mem/tls.crt", "/mem/tls.key"))
 	})
 
+	It("keeps running and restarts a failed Watch while the log handler panics at its error", func() {
+		h := runWith(func(url string) *memConfig {
+			c := newMemConfig(httpSettings(url), httpFiles())
+			c.watchErr = []error{errors.New("watch broke"), errors.New("watch broke again")}
+			return c
+		}, unreachable, runOptions{logger: func(l *slog.Logger) *slog.Logger {
+			return slog.New(logtest.PanicAt("watch the configuration", l.Handler()))
+		}})
+		Eventually(h.cfg.watchCalls).Should(Equal(1))
+		Eventually(func() int { return h.logged("recovered from a panic") }).Should(Equal(1))
+		// Steps until each retry, since a step before the engine arms its timer would be lost.
+		h.advanceBy(time.Second, func() bool { return h.cfg.watchCalls() == 2 })
+		h.advanceBy(time.Second, h.cfg.watching)
+		Expect(h.cfg.watchCalls()).To(Equal(3))
+	})
+
 	It("logs a Watch that returns early and restarts it after 5 s", func() {
 		h := run(func(url string) *memConfig {
 			c := newMemConfig(httpSettings(url), httpFiles())

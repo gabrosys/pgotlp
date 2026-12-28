@@ -35,6 +35,8 @@ ifneq ($(filter-out $(INTEGRATION_SHARDS),$(INTEGRATION_SHARD)),)
 $(error INTEGRATION_SHARD must be engine, pg or rest, not "$(INTEGRATION_SHARD)")
 endif
 INTEGRATION_PROCS ?= 4
+# engine's specs mostly wait, and with 4 processes its three longest can end up on one.
+PROCS_engine := 8
 SHARD_engine := ./engine
 SHARD_pg := ./internal/pg
 SHARD_rest := ./events ./executor ./internal/executor ./internal/facts ./internal/serverlog ./test/pgtest
@@ -62,7 +64,7 @@ test: ## Run unit tests with the race detector
 test-integration: $(addprefix test-integration-,$(or $(INTEGRATION_SHARD),$(INTEGRATION_SHARDS))) ## Run the integration tests with the race detector (needs Docker)
 
 test-integration-engine test-integration-pg: test-integration-%:
-	POSTGRES_IMAGE=$(POSTGRES_IMAGE) $(GO) tool ginkgo -race --procs=$(INTEGRATION_PROCS) --tags integration \
+	POSTGRES_IMAGE=$(POSTGRES_IMAGE) $(GO) tool ginkgo -race --procs=$(or $(PROCS_$*),$(INTEGRATION_PROCS)) --tags integration \
 		--focus-file=_integration_test.go --silence-skips $(SHARD_$*) -- -test.run=$(call suites_run,$(SHARD_$*))
 
 test-integration-rest:

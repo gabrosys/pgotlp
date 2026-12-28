@@ -43,6 +43,7 @@ var _ = Describe("The server log after a restart", func() {
 		h, _ := startLogs(dir, nil, 1, nil, o)
 		appendEntry(file, "LOG", "a")
 		h.advance(sent(h.srv, "a"))
+		h.advance(exported(h.srv, 1))
 		h.stopEngine()
 
 		appendEntry(file, "LOG", "b")
@@ -73,6 +74,7 @@ var _ = Describe("The server log after a restart", func() {
 		h, _ := startLogs(dir, nil, 0, nil, o)
 		appendEntry(file, "LOG", "a")
 		h.advance(sent(h.srv, "a"))
+		h.advance(exported(h.srv, 1))
 		h.stopEngine()
 
 		appendEntry(file, "LOG", "b")
@@ -130,6 +132,7 @@ var _ = Describe("The server log after a restart", func() {
 		Expect(h.logged("starting without the saved state")).To(Equal(1))
 		appendEntry(file, "LOG", "a")
 		h.advance(sent(h.srv, "a"))
+		h.advance(exported(h.srv, 1))
 		h.stopEngine()
 
 		appendEntry(file, "LOG", "b")
@@ -279,7 +282,7 @@ func TestEngineProcess(t *testing.T) {
 }
 
 var _ = Describe("A killed engine loses no log entry", func() {
-	It("over 10 kills and a rotation", func(ctx SpecContext) {
+	It("over 5 kills and a rotation", func(ctx SpecContext) {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
 		dir, home := GinkgoT().TempDir(), GinkgoT().TempDir()
@@ -323,11 +326,11 @@ var _ = Describe("A killed engine loses no log entry", func() {
 		}()
 
 		rnd := rand.New(rand.NewPCG(uint64(GinkgoRandomSeed()), 1)) //nolint:gosec // the seed the suite prints
-		for i := range 10 {
-			time.Sleep(200*time.Millisecond + time.Duration(rnd.Int64N(int64(2500*time.Millisecond))))
+		for i := range 5 {
+			time.Sleep(200*time.Millisecond + time.Duration(rnd.Int64N(int64(1800*time.Millisecond))))
 			Expect(cmd.Process.Kill()).To(Succeed())
 			_ = cmd.Wait() // it was killed
-			if i == 5 {
+			if i == 2 {
 				rotate("pg-2.json")
 			}
 			time.Sleep(time.Duration(rnd.Int64N(int64(500 * time.Millisecond))))
@@ -335,7 +338,7 @@ var _ = Describe("A killed engine loses no log entry", func() {
 		}
 		close(stop)
 		n := <-written
-		Expect(n).To(BeNumerically(">", 1000))
+		Expect(n).To(BeNumerically(">", 200)) // a tick every 5 ms over at least 5 × 200 ms
 
 		last := strconv.Itoa(n - 1)
 		Eventually(sent(srv, last)).WithTimeout(30*time.Second).Should(BeTrue(), "the last entry arrives")

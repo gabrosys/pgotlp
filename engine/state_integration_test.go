@@ -31,8 +31,8 @@ func eventTable(ctx SpecContext, database string) {
 	Expect(server.ExecIn(ctx, database, "CREATE TABLE t (id bigint, ts timestamptz DEFAULT clock_timestamp()); GRANT SELECT, INSERT ON t TO PUBLIC")).To(Succeed())
 }
 
-// eventConfig writes settings to home that send the rows of database's table to url, at most 200 a run, and returns
-// their path.
+// eventConfig writes settings to home that send the rows of database's table to url, at most 200 a run, and the
+// metrics every second, and returns their path.
 func eventConfig(home, url, database string) string {
 	GinkgoHelper()
 	writeFile(filepath.Join(home, "events.yaml"), fmt.Sprintf(`ev:
@@ -44,7 +44,7 @@ func eventConfig(home, url, database string) string {
 `, database))
 	path := filepath.Join(home, "settings.yaml")
 	writeFile(path, fmt.Sprintf(`postgres: {host: %s, port: %d, user: %s, passwordFile: %s}
-exporter: {endpoint: %[5]s/v1/metrics}
+exporter: {endpoint: %[5]s/v1/metrics, interval: 1s}
 events:
   endpoint: %[5]s/v1/logs
   exportInterval: 1s
@@ -95,13 +95,14 @@ var _ = Describe("Events after a restart", func() {
 		Expect(eventIDs(srv.Requests())).To(Equal(want))
 	}
 
-	It("sends the rows written in between once, and none of the overlap again", func(ctx SpecContext) {
+	It("sends the rows written in between once, and none of the overlap again", SpecPriority(1), func(ctx SpecContext) {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
 		eventTable(ctx, "resume_stop")
 		stop := start(srv, "resume_stop")
 		insert(ctx, "resume_stop", 1, 20)
 		arrived(srv, once(1, 20))
+		Eventually(exported(srv, 20)).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(BeTrue())
 		Expect(stop()).To(Succeed())
 
 		insert(ctx, "resume_stop", 21, 1020) // more than 5 runs send
@@ -133,7 +134,7 @@ var _ = Describe("Events after a restart", func() {
 })
 
 var _ = Describe("A killed engine loses no row", func() {
-	It("over 10 kills", func(ctx SpecContext) {
+	It("over 10 kills", SpecPriority(2), func(ctx SpecContext) {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
 		eventTable(ctx, "resume_kill")
@@ -195,6 +196,7 @@ var _ = Describe("A killed engine loses no row", func() {
 			}
 		}()
 
+		// Kills this far apart find queued rows in a save: the engine saves on a plan change and at the end.
 		for range 10 {
 			time.Sleep(500*time.Millisecond + time.Duration(rnd.Int64N(int64(4*time.Second))))
 			Expect(cmd.Process.Kill()).To(Succeed())
@@ -205,7 +207,7 @@ var _ = Describe("A killed engine loses no row", func() {
 		close(stop)
 		var n int
 		Eventually(written).WithTimeout(10 * time.Second).Should(Receive(&n))
-		Expect(n).To(BeNumerically(">", 2000))
+		Expect(n).To(BeNumerically(">", 2000)) // 200 rows/s over at least 10 × 500 ms
 
 		Eventually(func() int { return accepted()[n-1] }).WithTimeout(60*time.Second).WithPolling(200*time.Millisecond).
 			Should(BeNumerically(">", 0), "the last row arrives")

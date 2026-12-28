@@ -74,7 +74,7 @@ var _ = Describe("Run with many queries on one database", func() {
 		return runs, opened
 	}
 
-	It("batch in one session: opens at most 2 sessions a round for 20 queries of 4 s", func(ctx SpecContext) {
+	It("batch in one session: opens at most 2 sessions a round for 20 queries of 4 s", SpecPriority(1), func(ctx SpecContext) {
 		const n, interval = 20, 4 * time.Second
 		f := runQueriesOn(ctx, "batch", n, interval)
 		runs, opened := count(ctx, f, "batch", n)
