@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/gabrosys/pgotlp/compare/v0.5.0...v0.6.0) (2026-12-28)
+
+
+### Features
+
+* **engine:** resume after a restart ([#23](https://github.com/gabrosys/pgotlp/issues/23)) ([81d1082](https://github.com/gabrosys/pgotlp/commit/81d1082704d64156748658e8da27df2eef2a8aca))
+
 ## [0.5.0](https://github.com/gabrosys/pgotlp/compare/v0.4.0...v0.5.0) (2026-12-28)
 
 
