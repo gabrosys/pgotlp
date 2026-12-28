@@ -777,9 +777,9 @@ var _ = Describe("Loop", func() {
 			})
 
 			It("stops splitting once the tick deadline has passed ("+protocol+")", func() {
-				// The first part is held until the tick deadline, about 1.8 s after the tick: time enough to send it,
+				// The first part is held until the tick deadline, about 0.9 s after the tick: time enough to send it,
 				// and short of the exporter's 2 s per-attempt timeout.
-				srv, h := setup(exporterSettings(protocol, ""), 2*time.Second)
+				srv, h := setup(exporterSettings(protocol, ""), time.Second)
 				srv.Respond(otlptest.Response{Block: make(chan struct{})})
 
 				h.stepUntilTick(srv, 10*time.Millisecond)
