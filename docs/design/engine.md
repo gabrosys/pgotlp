@@ -127,6 +127,30 @@ Superuser refusal. Every new connection, of a facts round or a run, reads `rolsu
 
 A series that disappears can't be marked stale, because the Go SDK has no flags field, so backends see it age out.
 
+## The state file
+
+With `Options.StateFile` set, the engine saves how far the events and the server log were sent, and a later `engine.Run` with the same file goes on from there. It covers the time between the two, whether the process stopped, was killed or panicked. Without it the event windows and the log positions live in memory only.
+
+| Saved | Content |
+|---|---|
+| Per event query and database | The definition's fingerprint, the window state and the overlap hashes with their event times ([events.md](events.md#after-a-restart)) |
+| Per tracked server log file | The position, the name and a hash of the start of the file ([logs.md](logs.md#after-a-restart)) |
+| Once | A format version, the random key of the row hashes, and `logs.directory` and `logs.files` |
+
+The file holds no row, no log entry and no setting besides these two. Its mode is `0600`.
+
+- The state covers only records that left the queue: the collector accepted them, or an export dropped them. Records still in the queue count as not sent, so the next process reads them again from the database or the log files.
+- A save follows each tick of the events and the logs export loop, and the last export at shutdown. It is skipped when nothing changed.
+- A save writes a temporary file, `StateFile` with `.tmp` appended, syncs it and renames it over `StateFile`, so a kill or a crash of the machine leaves the old state or the new one. The host gives the process a directory it can write to.
+- Saves run on a goroutine of their own, one at a time, so a slow disk delays no query and no export. At shutdown the engine waits at most 2 s for the last one.
+- A failed save is logged once until one succeeds, and counted in `pgotlp_state_save_errors_total`. The engine goes on, and the next tick saves again.
+- At start the engine reads the file once and waits at most 2 s for it. A missing file is a first start. A file that can't be read in that time, is larger than 64 MiB, doesn't parse or has another format version is logged as a warning. The engine then begins as without a state, and the next save replaces the file.
+- One file belongs to one engine and one server. Two engines that share a file overwrite each other's state, and nothing detects it.
+
+Cost: a record that the collector accepted after the last save is sent again after a kill, at most the records of one tick. With the 50000 hashes of the default `maxOverlapHashes` a save writes about 1 MiB.
+
+Metrics have no saved state: a counter's start time begins anew, as OTLP expects after a restart.
+
 ## The `Extra` hook
 
 `Options.Extra func(engine.Round) []queries.Sample` adds samples the caller computes from the newest facts round to each export (`engine/engine.go`, `internal/producer/producer.go`):
@@ -159,6 +183,7 @@ The prefix is `pgotlp_`, and every attribute value comes from configuration, so 
 | `pgotlp_last_export_success_timestamp_seconds` | | Heartbeat: the last request with at least one accepted point. A push pipeline has no scrape `up`, so alerting uses this |
 | `otel.sdk.exporter.metric_data_point.exported` | `error.type` when failed, component and server attributes | Points accepted or rejected |
 | `otel.sdk.exporter.operation.duration` | `error.type` when failed, `http.response.status_code`, component and server attributes | Duration of a request after its last retry |
+| `pgotlp_state_save_errors_total` | | Failed saves of the [state file](#the-state-file) |
 | `go.*` | | Go runtime metrics of `go.opentelemetry.io/contrib/instrumentation/runtime` |
 
 The event self-metrics are in [events.md](events.md#self-metrics).

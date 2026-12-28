@@ -30,11 +30,25 @@ Each run of a query on a database reads the half-open window `[lower, upper)` (`
 | `lower`, after a run that finished its window | That run's `upper` minus `tolerance` |
 | `lower`, on the first run | `upper` minus `interval` minus `tolerance` |
 
-A first run is the first run of the query on that database after the engine starts, after its definition changes, or after the plan drops and adds it again, for example when a promotion moves a primary-only query. The window state lives in memory only. Cost: rows written while no engine runs the query are lost when the gap is longer than `interval` + `tolerance`.
+A first run is the first run of the query on that database after the engine starts, after its definition changes, or after the plan drops and adds it again, for example when a promotion moves a primary-only query. The window state lives in memory only, unless the engine has a state file ([After a restart](#after-a-restart)). Without one, rows written while no engine runs the query are lost when the gap is longer than `interval` + `tolerance`.
 
 A run that sends nothing leaves `lower` where it was, so the next run covers the missed window too. That holds for a failed, timed-out, skipped or refused run, and for one whose records don't fit in the queue. One that hits a cap moves `lower` only as far as it sent every row ([Rows left behind](#rows-left-behind)). A plan rebuild that keeps the query's definition keeps its window state, as it keeps the snapshot entry of an unchanged metric query ([configuration.md](configuration.md#hot-reload)).
 
 The tolerance exists because a row can become visible after a run has read its window: a row stamped with its transaction's start time and committed later, clock skew between the writer and this server, and replication lag on a standby all do that. The right value is the longest of those delays for the table, so the field has no default.
+
+## After a restart
+
+With a [state file](engine.md#the-state-file) the first run of a query on a database takes the saved window state instead of a first window, when the definition's fingerprint is the same:
+
+- `lower` is the saved one, however long ago that is. A long gap is read like a backlog, the oldest rows first and over several runs ([Rows left behind](#rows-left-behind)). Rows deleted in the meantime are lost.
+- The saved `lower` is never later than the event time of the oldest row that was still in the queue, so those rows are read again.
+- The saved hashes leave out the rows still in the queue, so the rows sent before are skipped and the others are not.
+- The state of a query that is not in the first plan is dropped, for example a primary-only query on a server that is a standby by then. Until there is a plan, the saves keep it.
+
+Besides overlap rows without a hash ([Duplicates](#duplicates)), a restart sends a row twice in two cases:
+
+- The collector accepted it after the last save.
+- An outage of the collector kept an older row in the queue for longer than `tolerance`, so the saved `lower` goes back further than the hashes do.
 
 ## Rows left behind
 
@@ -59,7 +73,7 @@ A run gives rows up in two cases:
 
 Consecutive windows overlap by `tolerance`, so a row in the overlap is read twice. For each query and database the engine keeps the hashes of the rows it read whose event time isn't before the next `lower`, and skips a row whose hash it holds. A row's hash covers every column name and value, so two rows with the same values in every column count as one event.
 
-All sets together hold at most `maxOverlapHashes`. A run that finishes its window and would pass it keeps the hashes that fit. The next run can send the other rows again, and `pgotlp_event_overlap_unkept_total` counts them. A run that leaves rows behind first gives up the hashes of rows newer than the oldest one it left, which count the same way. If the others still don't fit, it keeps the newest and moves `lower` up to them, so a row committed later and older than that is lost. A query that is catching up takes room from the others. A hash is 64 bits from Go's `hash/maphash`, seeded per process, so a run of 10000 rows against a full set of 10000 hashes drops a distinct row as a duplicate with a chance of about 5 in 10^12 (10^8 pairs over 2^64). The sets are lost with the window state, so a first run can send again the rows the previous process sent in its last overlap.
+All sets together hold at most `maxOverlapHashes`. A run that finishes its window and would pass it keeps the hashes that fit. The next run can send the other rows again, and `pgotlp_event_overlap_unkept_total` counts them. A run that leaves rows behind first gives up the hashes of rows newer than the oldest one it left, which count the same way. If the others still don't fit, it keeps the newest and moves `lower` up to them, so a row committed later and older than that is lost. A query that is catching up takes room from the others. A hash is the first 64 bits of a SHA-256 over a random key and the row, so nobody who can write to the table can build a row that hides another one, and the key can be saved with the hashes. A run of 10000 rows against a full set of 10000 hashes drops a distinct row as a duplicate with a chance of about 5 in 10^12 (10^8 pairs over 2^64). Without a state file the sets are lost with the window state, so a first run can send again the rows the previous process sent in its last overlap.
 
 ## Bounds
 
@@ -121,8 +135,8 @@ The body keeps each value's type (`events/convert.go`):
 - The events exporter uses `events.endpoint` as is, and the metrics exporter's protocol, TLS, headers and compression. Its per-attempt timeout is `exporter.timeout` when the settings file sets it, else the lower of 10 s and half of `events.exportInterval`; it must be at most half of `events.exportInterval`.
 - `Settings` built in Go can set `Events.Protocol`, `Events.Compression`, `Events.HeadersFile` and `Events.Timeout`. An empty or zero field takes the value above (`Settings.EventsExporter`). Retries follow the metrics exporter's rules within one `exportInterval`.
 - Records leave the queue only once the collector has accepted them. A transient failure leaves them at the head of the queue for the next tick. A permanent error drops the request's records and counts them. Rejected records of a partial success are counted and never retried.
-- At shutdown the loop makes one last export, bounded by the per-attempt timeout. Records still queued after it are lost.
-- A record can reach the collector twice: when a first run re-reads the previous process's overlap, and when a retry resends a request the collector had accepted before its response was lost.
+- At shutdown the loop makes one last export, bounded by the per-attempt timeout. Records still queued after it are lost, unless the engine has a state file: the next process then reads them again.
+- A record can reach the collector twice: when a run after a restart reads rows again that the previous process had sent, and when a retry resends a request the collector had accepted before its response was lost.
 
 ## Configuration
 

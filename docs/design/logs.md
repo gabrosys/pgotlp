@@ -24,16 +24,33 @@ A file is opened, read and closed in each poll, so no descriptor outlives a poll
 
 | Event | Position |
 |---|---|
-| A file matched at the first poll after start, or after `logs.directory` or `logs.files` changes | Its size at that poll: entries written before are not sent |
+| A file matched at the first poll after a start without saved positions, or after `logs.directory` or `logs.files` changes | Its size at that poll: entries written before are not sent |
 | A file that appears later, also across a reload that changes neither `logs.directory` nor `logs.files` | 0 |
 | A file whose size drops below its position | 0, because the server truncated it (`log_truncate_on_rotation`) |
 | A file that leaves the newest `limits.maxFiles`, or is removed | Forgotten, with its unread bytes |
 
-Positions live in memory only. Cost: entries written while no engine runs, and the unread tail of a file removed before the reader reaches it, are lost.
+Positions live in memory only, unless the engine has a state file ([After a restart](#after-a-restart)). Without one, entries written while no engine runs are lost. The unread tail of a file removed before the reader reaches it is lost either way.
 
 A full queue pauses reading. A record larger than `limits.maxQueuedBytes`, which no queue state can take, is dropped and counted as `too_large` instead. The entries wait in their file, and `pgotlp_log_lag_bytes` shows how far behind the reader is.
 
 A missing or unreadable directory, and a file that fails to open or read, are logged once until they recover and counted in `pgotlp_log_read_errors_total`; the reader tries again at the next poll. Log lines about the server log name the file and a byte offset, and never quote an entry. At shutdown, and when a reload replaces the reader, the engine waits at most 2 s for a reader stuck in a file call, such as a read on a hung network mount, and then goes on without it. The stuck poll keeps its descriptors and buffer until the call returns, reports nothing after that, and the next reader doesn't poll until it has returned, so within one `engine.Run` at most one poll is stuck at a time.
+
+### After a restart
+
+With a [state file](engine.md#the-state-file) the first poll takes the saved positions:
+
+| File at the first poll | Position |
+|---|---|
+| Its start has the hash of a saved file | The saved one, or 0 when the file is shorter than that |
+| No saved file has that hash, and `logs.directory` and `logs.files` are the saved ones | 0: PostgreSQL wrote it while no engine ran |
+| No saved file has that hash, and the directory or the pattern changed | Its size |
+
+- The hash covers the first 1024 bytes of a file, or the bytes before the position when they are fewer. The reader doesn't compare inode numbers across a restart, because a file system gives the number of a deleted file to a new one.
+- The saved position of a file is the start of its oldest entry that was still in the queue, so entries that no collector had accepted are read again.
+- However long the engine was away, it sends every selected entry of the newest `limits.maxFiles` files. Entries in older or removed files are lost.
+- A file that was tracked with nothing read of it has no hash and starts at 0.
+
+Cost: entries that the collector accepted after the last save are sent again.
 
 ## Parsing
 

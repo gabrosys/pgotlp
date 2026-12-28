@@ -13,6 +13,7 @@ The settings bound the engine's memory, connections, series and time; each bound
 - Event memory: `maxQueuedBytes`, twice `maxBytesPerRun` per run in flight, and `maxOverlapHashes` hashes, with record sizes that cover each record's memory ([events.md](events.md#bounds)).
 - Server log memory: `logs.limits.maxQueuedBytes`, a read buffer and a few copies of one line of `logs.limits.maxLineBytes`, the state of `logs.limits.maxFiles` files, and at most one stuck poll per `engine.Run`; a full queue pauses reading ([logs.md](logs.md#bounds)).
 - Server log time: no file descriptor outlives a poll, except in a poll stuck in a file call, and each poll reads at most `logs.limits.maxBytesPerPoll`.
+- State file: one save at a time, with one copy of the state in memory while it is written. It holds at most `maxOverlapHashes` hashes, one window for each definition of an event query on a database that is planned or has records in the queue, and `logs.limits.maxFiles` positions; a file over 64 MiB is not read ([engine.md](engine.md#the-state-file)).
 - Self-metrics: every attribute value comes from configuration, and each instrument allows 10000 series.
 - Panic log: at most 1024 sites remembered ([engine.md](engine.md#execution)).
 - `Extra`: one call at a time; a call that never returns holds one goroutine ([engine.md](engine.md#the-extra-hook)).

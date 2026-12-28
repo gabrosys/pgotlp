@@ -179,8 +179,8 @@ func (q *EventQueue) held() int {
 	return q.bytes + (cap(q.recs)-len(q.recs)+q.sent)*slotSize
 }
 
-// queued returns the number of records queued now.
-func (q *EventQueue) queued() int {
+// Len returns the number of records queued now.
+func (q *EventQueue) Len() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return len(q.recs) - q.sent

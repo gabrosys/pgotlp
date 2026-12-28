@@ -32,6 +32,7 @@ Metrics the engine reports about itself. The engine also exports the Go runtime 
 | `pgotlp_log_lag_bytes` | gauge | `By` |  | Bytes of the tracked server log files not yet read, at the end of the last poll. |
 | `pgotlp_log_read_errors_total` | counter | `{error}` |  | Failed server log directory listings and file reads. |
 | `pgotlp_last_log_export_success_timestamp_seconds` | gauge | `s` |  | Unix time of the last logs export request with at least one record the backend accepted. |
+| `pgotlp_state_save_errors_total` | counter | `{error}` |  | Failed saves of the state file. |
 
 ## Export
 

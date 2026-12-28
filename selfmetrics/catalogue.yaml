@@ -146,6 +146,11 @@
   instrument: gauge
   unit: s
   description: Unix time of the last logs export request with at least one record the backend accepted.
+- component: engine
+  name: pgotlp_state_save_errors_total
+  instrument: counter
+  unit: "{error}"
+  description: Failed saves of the state file.
 - component: export
   name: pgotlp_exports_total
   instrument: counter

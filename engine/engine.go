@@ -31,6 +31,7 @@ import (
 	"github.com/gabrosys/pgotlp/internal/scheduler"
 	"github.com/gabrosys/pgotlp/internal/serverlog"
 	"github.com/gabrosys/pgotlp/internal/snapshot"
+	"github.com/gabrosys/pgotlp/internal/state"
 	"github.com/gabrosys/pgotlp/internal/version"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
@@ -89,6 +90,10 @@ type Options struct {
 	Queries queries.UserQueries
 	// ReservedPrefixes disables a query with a metric name that starts with one of them, as for pgotlp_.
 	ReservedPrefixes []string
+	// StateFile is the path of the file that holds how far the events and the server log were sent, so that a later Run
+	// goes on from there. The process must be able to write its directory, and one file belongs to one engine. Empty means none:
+	// the engine writes nothing to disk, and a restart begins anew.
+	StateFile string
 }
 
 // RoundOutcome is how a facts round ended.
@@ -127,6 +132,45 @@ func Run(ctx context.Context, o Options) error {
 	}
 	e.run(ctx)
 	return nil
+}
+
+// openState reads the state file and starts to save to it; without Options.StateFile it does nothing.
+func (e *engine) openState(ctx context.Context) {
+	if e.stateFile == "" {
+		return
+	}
+	saved := state.Load(ctx, e.stateFile)
+	if saved.Events != nil {
+		e.plan.windows = saved.Events
+	}
+	e.savedLogs = saved.Logs
+	e.setPositions(func() *serverlog.Positions { return saved.Logs })
+	e.saver = state.NewSaver(ctx, e.stateFile, e.state, e.stats.StateSaveError)
+}
+
+// state returns what the state file holds now.
+func (e *engine) state() state.State {
+	s := state.State{Events: e.plan.windows}
+	if positions := e.positions.Load(); positions != nil {
+		s.Logs = (*positions)()
+	}
+	return s
+}
+
+func (e *engine) setPositions(positions func() *serverlog.Positions) { e.positions.Store(&positions) }
+
+// forgetPositions makes the server log begin anew when it comes back, also after a restart.
+func (e *engine) forgetPositions() {
+	e.savedLogs = nil
+	e.positions.Store(nil)
+	e.save()
+}
+
+// save asks for a save of the state file; without one it does nothing.
+func (e *engine) save() {
+	if e.saver != nil {
+		e.saver.Wake()
+	}
 }
 
 // runner runs jobs on a pool with the executor built for one set of limits.
@@ -231,11 +275,13 @@ type loopRun struct {
 }
 
 type engine struct {
-	cfg      Config
-	rnd      *rand.Rand // control goroutine only
-	resource func() *resource.Resource
-	extra    func(Round) []queries.Sample
-	gather   func(context.Context, settings.Settings) (planner.Facts, error)
+	cfg       Config
+	rnd       *rand.Rand // control goroutine only
+	resource  func() *resource.Resource
+	extra     func(Round) []queries.Sample
+	stateFile string       // Options.StateFile
+	saver     *state.Saver // nil without a state file
+	gather    func(context.Context, settings.Settings) (planner.Facts, error)
 
 	stats  *selfmetrics.Stats
 	store  *snapshot.Store
@@ -247,13 +293,15 @@ type engine struct {
 	// eventErrs is errs for event queries, whose keys are apart from the metric queries'.
 	eventErrs errorLog
 
-	active  atomic.Bool               // a valid configuration is in force
-	round   atomic.Pointer[Round]     // the newest facts round; nil before the first
-	files   atomic.Pointer[[]string]  // what the watch covers besides the settings
-	events  atomic.Pointer[eventSink] // nil without events in the settings in force
-	logs    atomic.Pointer[logSink]   // nil without logs in the settings in force
-	changed chan struct{}             // the watch saw a change
-	early   chan struct{}             // a run lost its connection
+	active atomic.Bool               // a valid configuration is in force
+	round  atomic.Pointer[Round]     // the newest facts round; nil before the first
+	files  atomic.Pointer[[]string]  // what the watch covers besides the settings
+	events atomic.Pointer[eventSink] // nil without events in the settings in force
+	logs   atomic.Pointer[logSink]   // nil without logs in the settings in force
+	// positions returns how far the server log was sent, for the state file; nil when there is nothing to save.
+	positions atomic.Pointer[func() *serverlog.Positions]
+	changed   chan struct{} // the watch saw a change
+	early     chan struct{} // a run lost its connection
 
 	mu      sync.Mutex // guards runner and refused, which only the control goroutine writes
 	runner  *runner
@@ -265,10 +313,11 @@ type engine struct {
 
 	// The fields below belong to the control goroutine.
 	loop          *loopRun
-	eventLoop     *loopRun        // nil without events in the settings in force
-	logLoop       *loopRun        // nil without logs in the settings in force
-	logReader     *readerRun      // nil without logs in the settings in force
-	logIdle       <-chan struct{} // the Idle of the last reader stopped without a successor; nil without one
+	eventLoop     *loopRun             // nil without events in the settings in force
+	logLoop       *loopRun             // nil without logs in the settings in force
+	logReader     *readerRun           // nil without logs in the settings in force
+	savedLogs     *serverlog.Positions // from the state file, until a reader takes them; nil without
+	logIdle       <-chan struct{}      // the Idle of the last reader stopped without a successor; nil without one
 	factsTimer    clock.Timer
 	earlyTimer    clock.Timer
 	lastFacts     time.Time
@@ -285,15 +334,16 @@ func newEngine(ctx context.Context, o Options, gather func(context.Context, sett
 		return nil, errors.New("engine: Options.Config is nil")
 	}
 	e := &engine{
-		cfg:      o.Config,
-		rnd:      o.Rand,
-		resource: o.Resource,
-		extra:    o.Extra,
-		gather:   gather,
-		stats:    selfmetrics.NewStats(),
-		store:    snapshot.New(0),
-		changed:  make(chan struct{}, 1),
-		early:    make(chan struct{}, 1),
+		cfg:       o.Config,
+		rnd:       o.Rand,
+		resource:  o.Resource,
+		extra:     o.Extra,
+		stateFile: o.StateFile,
+		gather:    gather,
+		stats:     selfmetrics.NewStats(),
+		store:     snapshot.New(0),
+		changed:   make(chan struct{}, 1),
+		early:     make(chan struct{}, 1),
 	}
 	if e.rnd == nil {
 		e.rnd = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())) //nolint:gosec // jitter, not security
@@ -313,7 +363,10 @@ func newEngine(ctx context.Context, o Options, gather func(context.Context, sett
 	}
 
 	e.sched = scheduler.New(e.newRand(), e.runJob, e.skipped, e.closeIdle)
-	e.plan = newReplanner(o.Config, o.ReservedPrefixes, o.Queries, e.stats, e.store, &e.errs, &e.eventErrs, e.sched.Update)
+	e.plan = newReplanner(o.Config, o.ReservedPrefixes, o.Queries, e.stats, e.store, &e.errs, &e.eventErrs, func(p planner.Plan) {
+		e.sched.Update(p)
+		e.save() // the plan can drop windows
+	})
 	return e, nil
 }
 
@@ -337,6 +390,7 @@ func (e *engine) newRand() *rand.Rand {
 func (e *engine) run(ctx context.Context) {
 	logger := logctx.From(ctx)
 	logger.Info("starting the metrics engine", "config", e.cfg.Name(), "version", version.Version)
+	e.openState(ctx)
 
 	schedCtx, stopSched := context.WithCancel(ctx)
 	schedDone := make(chan struct{})
@@ -450,6 +504,9 @@ func (e *engine) shutdown(ctx context.Context, stopSched context.CancelFunc, sch
 	<-schedDone
 	e.stopEvents()
 	e.stopLogs()
+	if e.saver != nil {
+		e.saver.Close()
+	}
 	if r := e.setRunner(nil); r != nil {
 		r.pool.Close()
 	}
@@ -615,6 +672,7 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 	l := s.Logs
 	if l == nil {
 		e.stopLogs()
+		e.forgetPositions()
 		return
 	}
 	next := &logSink{maxBytes: l.Limits.MaxQueuedBytes}
@@ -628,6 +686,7 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 		next.pipeline = newLogPipeline(res)
 		stopRun(&e.logLoop)
 		loop := newLogLoop(next.queue, exp, e.newRand(), e.stats, l.ExportInterval, l.MaxRecordsPerRequest)
+		loop.AfterTick(e.save)
 		e.logLoop = goRun(ctx, "run the logs export loop", loop.Run)
 	}
 	e.logs.Store(next)
@@ -644,6 +703,13 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 		return ""
 	}
 	r := newLogReader(*l, rules, sink, e.stats)
+	if e.saver != nil {
+		r.SetUnsent(next.queue.Len)
+		if e.savedLogs != nil {
+			r.Resume(*e.savedLogs)
+			e.savedLogs = nil
+		}
+	}
 	if old := e.logReader; old != nil {
 		stopRun(&old.loopRun)
 		r.TakeOver(old.reader)
@@ -651,6 +717,9 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 		r.After(e.logIdle)
 	}
 	e.logIdle = nil
+	if e.saver != nil {
+		e.setPositions(r.Positions)
+	}
 	e.logReader = &readerRun{reader: r, spec: spec, loopRun: goRun(ctx, "run the server log reader", func(ctx context.Context) error {
 		r.Run(ctx)
 		return nil
@@ -687,6 +756,7 @@ func (e *engine) setEvents(ctx context.Context, s settings.Settings, res *resour
 	ev := s.Events
 	if ev == nil {
 		e.stopEvents()
+		e.plan.windows.SetUnsent(nil)
 		return
 	}
 	next := &eventSink{limits: ev.Limits}
@@ -695,11 +765,15 @@ func (e *engine) setEvents(ctx context.Context, s settings.Settings, res *resour
 		next.queue.SetMaxBytes(ev.Limits.MaxQueuedBytes)
 	} else {
 		next.queue = export.NewEventQueue(ev.Limits.MaxQueuedBytes, e.stats)
+		if e.saver != nil {
+			e.plan.windows.SetUnsent(next.queue.Len)
+		}
 	}
 	if logExp != nil {
 		next.pipeline = newEventPipeline(res)
 		stopRun(&e.eventLoop)
 		l := newEventLoop(next.queue, logExp, e.newRand(), e.stats, ev.ExportInterval, ev.MaxRecordsPerRequest)
+		l.AfterTick(e.save)
 		e.eventLoop = goRun(ctx, "run the events export loop", l.Run)
 	}
 	e.events.Store(next)
@@ -772,7 +846,12 @@ func (e *engine) teardown() {
 	stopRun(&e.loop)
 	e.active.Store(false)
 	e.stopEvents()
+	e.plan.windows.SetUnsent(nil)
+	hadLogs := e.logReader != nil
 	e.stopLogs()
+	if hadLogs { // at a start without a configuration yet, the saved positions wait for one
+		e.forgetPositions()
+	}
 	e.round.Store(&Round{Rounds: e.rounds, Failures: e.roundFailures})
 	e.factsFailures = 0
 	e.factsFailing = false
@@ -826,7 +905,7 @@ func (e *engine) runJob(ctx context.Context, job planner.Job, slow bool) (held t
 	if job.Event == nil {
 		e.record(ctx, exec.Run(ctx, job), executor.RunTimeout(r.limits))
 	} else if sink := e.events.Load(); sink != nil {
-		e.recordEvent(ctx, exec.RunEvent(ctx, job, &e.plan.windows, sink.limits), sink)
+		e.recordEvent(ctx, exec.RunEvent(ctx, job, e.plan.windows, sink.limits), sink)
 	}
 	// A reload during the run may have changed the number of connections.
 	if r := e.currentRunner(); r != nil && r.spec.postgres.MaxConnections == 1 {

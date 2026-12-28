@@ -59,6 +59,7 @@ type EventLoop struct {
 	stats      signalStats
 	interval   time.Duration
 	maxRecords int
+	afterTick  func() // nil means none
 
 	lastFailure string // the error.type of the last failed request, "" while requests succeed; Run only
 }
@@ -78,6 +79,10 @@ func NewLogLoop(
 ) *EventLoop {
 	return &EventLoop{queue: q, exp: exp, rnd: rnd, stats: logStats(stats), interval: interval, maxRecords: max(maxRecords, 1)}
 }
+
+// AfterTick makes the loop call fn at the end of each tick and after the last export, once the records that were
+// sent have left the queue. fn must not block. Call it before Run.
+func (l *EventLoop) AfterTick(fn func()) { l.afterTick = fn }
 
 // Run exports after a random offset below one interval and then once per interval, until ctx ends.
 // It then makes one last export within the per-attempt timeout and shuts the exporter down. An interval
@@ -122,10 +127,13 @@ func (l *EventLoop) finish(ctx context.Context) {
 
 // drain sends the queued records in requests until the queue is empty or a request fails transiently.
 func (l *EventLoop) drain(ctx context.Context) {
+	if l.afterTick != nil {
+		defer l.afterTick()
+	}
 	l.queue.sending.Lock()
 	defer l.queue.sending.Unlock()
 	// The records queued now; later ones wait for the next drain.
-	left := l.queue.queued()
+	left := l.queue.Len()
 	for left > 0 {
 		batch, keys := l.queue.next(left, l.maxRecords, l.exp.maxRequest())
 		done, stop := l.send(ctx, batch, keys)

@@ -418,6 +418,8 @@ type runOptions struct {
 	queue    func(current func() (sink any, enqueue func([]events.Record) bool))
 	resource func() *resource.Resource       // replaces the memResource function when set
 	logger   func(*slog.Logger) *slog.Logger // wraps the engine's logger when set
+	// the engine's Options.StateFile
+	stateFile string
 }
 
 // runWith is run with o.
@@ -456,6 +458,8 @@ func runWith(cfg func(url string) *memConfig, facts factsFunc, o runOptions) *ha
 		Resource: func() *resource.Resource { return memResource },
 		Rand:     mathrand.New(mathrand.NewPCG(1, 2)), //nolint:gosec // seeded jitter for the test
 		Extra:    extra,
+
+		StateFile: o.stateFile,
 	}
 	if o.resource != nil {
 		opts.Resource = o.resource

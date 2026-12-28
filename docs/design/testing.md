@@ -14,6 +14,7 @@ Tests come first for every behaviour. They use Ginkgo and Gomega, except the fuz
 - settings parsing and validation, including a missing `postgres.user` and the metric name with and without `metricPrefix`;
 - reload, through an in-memory `engine.Config` with no file and no watch backend: a metric and an event reach `test/otlptest`, and a change through its `Watch` callback reloads;
 - the server log reader on a temporary directory: positions at start and for new files, rename, truncation, removal, the newest `maxFiles`, partial lines, each cap, a full queue that pauses reading, each selection rule key, `include` and `exclude` together, redaction, `dropFields`, the severity and attribute mapping, and invalid UTF-8;
+- the state file: a restart after a stop and after a kill at any point between two saves loses no log entry and no row; a log file that was rotated, truncated or replaced under the same inode number while no engine ran; a missing, damaged, oversized or unwritable file, and a disk that hangs, neither stop nor block the engine;
 - `Options.Logger` nil and non-nil; `Options.Resource` on every metric and event, rebuilt in place when its attributes change and left alone when they don't; `Options.Extra` exported in the same batch as the query samples, capped by `maxSeriesTotal`, recovered when it panics, and skipped while a call outlasts half the time to the tick's deadline.
 
 The queries parser is also fuzzed (`queries/fuzz_test.go`).
@@ -32,6 +33,7 @@ Build tag `integration`, run by `make test-integration`. `test/pgtest` starts th
 - shared connections: a batch runs on one connection; a setting, a role and an advisory lock that one query leaves are gone in the next; a limit that one query switches off holds for the next; a query that reads `pg_settings` sees the server's values; `DROP DATABASE` succeeds while queries of that database run without a pause; a query that runs into its timeout doesn't hold back a query of 1 s;
 - kept connections: a lane keeps its connection between runs; `DROP DATABASE`, a rename and a copy of a database succeed while its connection is kept, and `DROP DATABASE` also while its queries run without a pause; a superuser role, a smart shutdown and a watch that fails close the idle connections; the open connections stay within `maxConnections`, the watch included (`internal/pg/watch_integration_test.go`);
 - the server log: `test/pgtest` starts PostgreSQL with `logging_collector=on`, `log_destination=jsonlog` and `log_directory` on a directory the test reads; an entry of each rule key reaches `test/otlptest`, and a rotation (`pg_rotate_logfile()`) loses no entry;
+- a restart with a state file: rows written while no engine runs are sent, and no row of the overlap is sent twice;
 - `example_test.go`: `engine.FileConfig` and `engine.Run` against `test/pgtest` and `test/otlptest`, until one metric is received.
 
 ## CI

@@ -1,6 +1,7 @@
 package events
 
 import (
+	"crypto/rand"
 	"errors"
 	"sync"
 	"time"
@@ -28,10 +29,17 @@ func (s State) First() bool { return s.Lower.IsZero() }
 // Windows holds the State of each planned event job. The zero value holds none. Its methods may be
 // called from any goroutine.
 type Windows struct {
-	mu     sync.Mutex // guards states and hashes
+	mu     sync.Mutex // guards every field
 	states map[Key]*window
-	hashes int // the hashes every overlap set holds together
+	hashes int             // the hashes every overlap set of states holds together
+	saved  map[job]*window // from a saved state, until the first plan takes them
+	key    [keySize]byte   // of the row hashes; zero until the first run begins
+	unsent func() int      // the records in the queue; nil when nothing saves w
+	queued []queuedRow     // the rows of the records in the queue, the oldest first, and of some that left it
 }
+
+// keySize is the bytes of the key of the row hashes.
+const keySize = 32
 
 type window struct {
 	fingerprint string
@@ -40,7 +48,8 @@ type window struct {
 }
 
 // Plan keeps the state of each job of planned, keyed to its fingerprint, whose fingerprint is unchanged,
-// starts the other jobs as first runs and drops the states of jobs missing from planned.
+// starts the other jobs as first runs and drops the states of jobs missing from planned. The first Plan treats a saved
+// state like one it had planned; a nil planned, for a plan made without facts, leaves the saved states waiting.
 func (w *Windows) Plan(planned map[Key]string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -50,7 +59,15 @@ func (w *Windows) Plan(planned map[Key]string) {
 			next[k] = prev
 			continue
 		}
+		if prev, ok := w.saved[job{k, fp}]; ok {
+			next[k] = prev
+			w.hashes += len(prev.state.Overlap)
+			continue
+		}
 		next[k] = &window{fingerprint: fp}
+	}
+	if planned != nil {
+		w.saved = nil
 	}
 	for k, prev := range w.states {
 		if next[k] != prev {
@@ -80,8 +97,11 @@ func (w *Windows) Begin(k Key, d *Definition, now, started time.Time) *Run {
 	if !ok || cur.fingerprint != d.Fingerprint {
 		return nil
 	}
+	if w.key == ([keySize]byte{}) {
+		_, _ = rand.Read(w.key[:]) // it never fails
+	}
 	r := &Run{
-		Key: k, Lower: cur.state.Lower, Upper: now.UTC(), Dropped: map[DropReason]int{},
+		hashKey: w.key, Key: k, Lower: cur.state.Lower, Upper: now.UTC(), Dropped: map[DropReason]int{},
 		def: d, started: started, prev: cur.state.Overlap, window: cur,
 	}
 	if cur.state.First() {
@@ -134,6 +154,9 @@ func (w *Windows) Finish(r *Run, q Queue, maxHashes int, stats *selfmetrics.Stat
 			return true, true
 		}
 		stats.EventRecords(query, db, len(r.Records))
+		if w.unsent != nil {
+			w.queued = append(w.queued, r.queued...)
+		}
 	}
 	for reason, n := range r.Dropped {
 		if n > 0 {
@@ -155,6 +178,7 @@ func (w *Windows) Finish(r *Run, q Queue, maxHashes int, stats *selfmetrics.Stat
 		stats.EventOverlapUnkept(query, db, unkept)
 	}
 	cur.state = next
+	w.trim()
 	return r.left || r.cut || r.stopped, true
 }
 
