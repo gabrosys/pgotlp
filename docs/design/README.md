@@ -7,7 +7,7 @@ Files:
 - [README.md](README.md): what the library is, targets, goals, non-goals, hard rules and names.
 - [architecture.md](architecture.md): the packages, the data flow, the `engine.Config` seam, `engine.Options` and the PostgreSQL sessions.
 - [configuration.md](configuration.md): the settings, the queries files, loading, validation and hot reload.
-- [engine.md](engine.md): field semantics, planning, scheduling, execution, snapshot, export, the `Extra` hook and the self-metrics.
+- [engine.md](engine.md): field semantics, planning, scheduling, execution, snapshot, export, the state file, the `Extra` hook and the self-metrics.
 - [events.md](events.md): event queries: the window, duplicates, bounds, the record and its export.
 - [logs.md](logs.md): the server log: reading, selection rules, secrets, the record, bounds and export.
 - [performance.md](performance.md): what bounds memory, connections and series.
@@ -37,11 +37,11 @@ What uses the library is not its concern: it reads no environment variable for i
 5. Event queries: each run reads the rows of a time window since the previous run and sends each row as an OTLP event, with bounded memory ([events.md](events.md)).
 6. A configuration source that any store can implement, a file or anything else ([architecture.md](architecture.md#the-engineconfig-seam)).
 7. The server log: entries of the `jsonlog` files that the `logs` rules select, sent as OTLP log records, with bounded memory and no connection to the server ([logs.md](logs.md)).
+8. With a state file, event queries and the server log go on after a restart or a kill of the host process where the collector had accepted their records ([engine.md](engine.md#the-state-file)).
 
 ## Non-goals
 
 - Server log formats other than `jsonlog`, and log sources other than files in a directory: `stderr`, `csvlog`, syslog, the event log and pipes.
-- Resuming the server log after a restart: positions live in memory.
 - Traces.
 - Prometheus compatibility as a requirement. Metric names come from the queries files and the `metricPrefix` setting; how a Prometheus backend translates them is up to that backend.
 - Tracking executed queries. Metrics are per server and per database. No deny-list stops query text from becoming a label, beyond the cardinality caps, and an event query sends whatever its SQL selects.

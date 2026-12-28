@@ -87,6 +87,7 @@ type Options struct {
 	Extra            func(engine.Round) []queries.Sample
 	Queries          queries.UserQueries
 	ReservedPrefixes []string
+	StateFile        string
 }
 ```
 
@@ -99,6 +100,7 @@ type Options struct {
 | `Extra` | Samples the caller computes from the newest facts round, exported with each collection. A counter or histogram sample exports its `Start` as its start time, and a call that has not returned halfway to the tick's deadline exports nothing ([engine.md](engine.md#the-extra-hook)). Nil means none |
 | `Queries` | Queries in the queries format, loaded before the queries files under the source name `builtin` (`sources.BuiltinSource`). A file can replace one by its key ([configuration.md](configuration.md#sources)) |
 | `ReservedPrefixes` | Metric name prefixes the caller reserves. A query with a metric name, after `metricPrefix`, that starts with one is disabled at load with the reason `metric names start with <prefix>`, as for `pgotlp_` ([configuration.md](configuration.md#parsing-and-validation)). `engine.Definitions` takes the same list. Nil reserves none |
+| `StateFile` | The path of the file that holds how far the events and the server log were sent, so that a later `Run` goes on from there ([engine.md](engine.md#the-state-file)). Relative to the working directory of the process. Empty means none: the engine writes nothing to disk, and a restart begins anew |
 
 There is no clock in the public API ([testing.md](testing.md#unit-tests)).
 
