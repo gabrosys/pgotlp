@@ -52,6 +52,7 @@ var _ = Describe("Catalogue", func() {
 			{"pgotlp_log_lag_bytes", "gauge", "By", nil},
 			{"pgotlp_log_read_errors_total", "counter", "{error}", nil},
 			{"pgotlp_last_log_export_success_timestamp_seconds", "gauge", "s", nil},
+			{"pgotlp_state_save_errors_total", "counter", "{error}", nil},
 			{"pgotlp_exports_total", "counter", "{export}", []string{"outcome"}},
 			{"pgotlp_last_export_success_timestamp_seconds", "gauge", "s", nil},
 			{

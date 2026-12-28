@@ -75,11 +75,27 @@ type Reader struct {
 	buf      *bufio.Reader       // used by one poll at a time
 	failing  latch.Latch[string] // read failures logged and not recovered: dirKey or a file name
 
-	mu      sync.Mutex      // guards files, started, idle, stopped and the fields of each tracked
-	files   []*tracked      // newest first
-	started bool            // a poll ran: a file seen later starts at 0
-	idle    <-chan struct{} // closed once the last poll, of r or of the reader r is after, returns
-	stopped bool            // Run returned: a poll left behind reports nothing
+	unsent func() int // the entries passed to the sink that are still queued; nil when Positions isn't needed
+
+	mu       sync.Mutex      // guards the fields below and those of each tracked
+	files    []*tracked      // newest first
+	started  bool            // a poll ran: a file seen later starts at 0
+	idle     <-chan struct{} // closed once the last poll, of r or of the reader r is after, returns
+	stopped  bool            // Run returned: a poll left behind reports nothing
+	queued   []queuedEntry   // the entries passed to the sink that may still be queued, oldest first
+	saved    []Position      // the positions of an earlier process that no file has taken yet
+	listed   source          // the directory files and saved come from; zero before the first listing
+	savedDir string          // the directory saved comes from
+	resumed  bool            // Resume was called and no poll has listed the directory since
+}
+
+// source is a directory and the pattern of the files read in it.
+type source struct{ directory, pattern string }
+
+// queuedEntry is where an entry passed to the sink begins.
+type queuedEntry struct {
+	file *tracked // nil once the file was truncated
+	pos  int64
 }
 
 // tracked is a file the reader follows.
@@ -89,6 +105,9 @@ type tracked struct {
 	size     int64
 	pos      int64
 	skipping bool // pos is inside a line longer than maxLineBytes
+
+	start     []byte // the first headBytes of the file, or what it had when it was read last; nil without unsent
+	unmatched bool   // not compared with the saved positions yet
 }
 
 // NewReader returns a reader of l's directory and files that passes the records rules select to sink, which
@@ -127,22 +146,106 @@ func (r *Reader) SetOpen(open func(root *os.Root, name string) (File, error)) { 
 // SetRules makes rules apply from the next line read.
 func (r *Reader) SetRules(rules *Rules) { r.rules.Store(rules) }
 
+// SetUnsent makes r keep what Positions needs: unsent returns how many of the entries passed to the sink are still
+// queued, and the sink's queue sends in order. Call it before r.Run.
+func (r *Reader) SetUnsent(unsent func() int) { r.unsent = unsent }
+
+// Resume makes the files r finds that p knows start at their saved position, and with the directory and pattern of p
+// the others at 0. Call it after SetUnsent and before r.Run.
+func (r *Reader) Resume(p Positions) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.saved, r.savedDir = slices.Clone(p.Files), p.Directory
+	r.listed = source{p.Directory, p.Pattern}
+	r.started = r.listed == source{r.dir, r.pattern}
+	r.resumed = true
+}
+
+// Positions returns how far each file was sent: up to its oldest entry still queued, or as far as it was read. It
+// returns nil before the first listing.
+func (r *Reader) Positions() *Positions {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.listed == (source{}) {
+		return nil
+	}
+	r.trim()
+	first := make(map[*tracked]int64, len(r.files))
+	for _, q := range r.queued {
+		if _, ok := first[q.file]; !ok {
+			first[q.file] = q.pos
+		}
+	}
+	p := &Positions{Directory: r.listed.directory, Pattern: r.listed.pattern, Files: []Position{}}
+	for _, t := range r.files {
+		if t.unmatched {
+			continue // its saved position is still in r.saved
+		}
+		pos, skipping := t.pos, t.skipping
+		if q, ok := first[t]; ok {
+			pos, skipping = q, false
+		}
+		p.Files = append(p.Files, newPosition(t.name, t.start, pos, skipping))
+	}
+	p.Files = append(p.Files, r.unused(r.limits.MaxFiles-len(p.Files))...)
+	return p
+}
+
+// unused returns the saved positions that no file has taken yet, at most room: first those with the name of a file that
+// wasn't compared with them, since the others can belong to files that are gone. Call it with r.mu held.
+func (r *Reader) unused(room int) []Position {
+	if len(r.saved) <= room {
+		return r.saved
+	}
+	waiting := make(map[string]bool, len(r.files))
+	for _, t := range r.files {
+		waiting[t.name] = t.unmatched
+	}
+	out := slices.Clone(r.saved)
+	slices.SortStableFunc(out, func(a, b Position) int {
+		switch {
+		case waiting[a.Name] == waiting[b.Name]:
+			return 0
+		case waiting[a.Name]:
+			return -1
+		}
+		return 1
+	})
+	return out[:max(room, 0)]
+}
+
+// trim forgets the entries that left the queue. Call it with r.mu held.
+func (r *Reader) trim() {
+	if n := len(r.queued) - r.unsent(); n >= len(r.queued) {
+		r.queued = nil
+	} else if n > 0 {
+		r.queued = r.queued[n:]
+	}
+}
+
 // TakeOver gives r the positions prev holds, so the files r's first poll finds among them keep their position,
 // and makes r wait for prev's last poll as After does. With the same directory and pattern, a file r finds later
 // starts at 0, as in prev. Call it before r.Run and after prev.Run returns.
 func (r *Reader) TakeOver(prev *Reader) {
 	prev.mu.Lock()
 	files := make([]*tracked, len(prev.files))
+	copies := make(map[*tracked]*tracked, len(prev.files))
 	for i, t := range prev.files {
 		c := *t
-		files[i] = &c
+		files[i], copies[t] = &c, &c
 	}
+	queued := slices.Clone(prev.queued)
+	for i := range queued {
+		queued[i].file = copies[queued[i].file]
+	}
+	saved, savedDir, listed, resumed := slices.Clone(prev.saved), prev.savedDir, prev.listed, prev.resumed
 	started := prev.started && prev.dir == r.dir && prev.pattern == r.pattern
 	idle := prev.idle
 	prev.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.files, r.started, r.idle = files, started, idle
+	r.queued, r.saved, r.savedDir, r.listed, r.resumed = queued, saved, savedDir, listed, resumed
 }
 
 // Idle returns a channel closed once no poll of r, or of the reader r waits for, runs.
@@ -215,7 +318,7 @@ func (r *Reader) poll(ctx context.Context) {
 func (r *Reader) read(ctx context.Context, logger *slog.Logger) {
 	var counts [len(outcomes)]int
 	defer r.report(func() {
-		r.started = true
+		r.started = r.started || !r.resumed // a resumed reader tells old files from new ones at its first listing
 		var lag int64
 		for _, t := range r.files {
 			lag += max(t.size-t.pos, 0)
@@ -245,6 +348,11 @@ func (r *Reader) read(ctx context.Context, logger *slog.Logger) {
 	r.recovered(logger, dirKey)
 
 	files := r.track(listed)
+	defer func() {
+		if ctx.Err() == nil {
+			r.settle()
+		}
+	}()
 	// A line may need maxLineBytes and its newline in one poll.
 	budget := int64(max(r.limits.MaxBytesPerPoll, r.limits.MaxLineBytes+1))
 	for _, t := range slices.Backward(files) {
@@ -253,6 +361,17 @@ func (r *Reader) read(ctx context.Context, logger *slog.Logger) {
 		if stop || budget <= 0 || ctx.Err() != nil {
 			return
 		}
+	}
+}
+
+// settle ends a poll that listed the directory: from now on Positions names it, and once every file was compared with
+// the saved positions the ones left belong to files that are gone.
+func (r *Reader) settle() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.listed, r.resumed = source{r.dir, r.pattern}, false
+	if !slices.ContainsFunc(r.files, func(t *tracked) bool { return t.unmatched }) {
+		r.saved = nil
 	}
 }
 
@@ -318,6 +437,9 @@ func (r *Reader) track(listed []os.FileInfo) []*tracked {
 		} else if !r.started {
 			t.pos = info.Size()
 		}
+		if i < 0 {
+			t.unmatched = len(r.saved) > 0
+		}
 		t.name, t.info, t.size = info.Name(), info, info.Size()
 		next = append(next, t)
 		names[t.name] = true
@@ -365,6 +487,17 @@ func (r *Reader) readFile(
 		return 0, false // replaced since the listing
 	}
 	size := info.Size()
+	if ctx.Err() != nil {
+		return 0, true
+	}
+	if r.unsent != nil {
+		if err := r.identify(f, t, size); err != nil {
+			return failed("read a server log file", err)
+		}
+		r.mu.Lock()
+		pos, skipping = t.pos, t.skipping
+		r.mu.Unlock()
+	}
 	if size < pos {
 		pos, skipping = 0, false // truncated
 	}
@@ -388,7 +521,7 @@ func (r *Reader) readFile(
 		case err == nil && skipping:
 			skipping = false // the end of a line too large
 		case err == nil:
-			o, ok := r.entry(ctx, logger, name, pos, line[:len(line)-1])
+			o, ok := r.entry(ctx, logger, t, name, pos, line[:len(line)-1])
 			if !ok {
 				return n, true
 			}
@@ -416,9 +549,50 @@ func (r *Reader) readFile(
 	}
 }
 
-// entry passes the entry of line, at offset pos of file name, to the sink when the rules select it, and returns
+// identify reads the start of t's file f, of size bytes, when it is not known in full, and gives t the saved position of
+// a file with the same start. A truncated file loses its start and its queued entries, which can't be read again.
+func (r *Reader) identify(f File, t *tracked, size int64) error {
+	r.mu.Lock()
+	if size < t.pos && !t.unmatched {
+		t.pos, t.skipping, t.start = 0, false, nil
+		for i := range r.queued {
+			if r.queued[i].file == t {
+				r.queued[i].file = nil
+			}
+		}
+	}
+	known := len(t.start)
+	unmatched := t.unmatched
+	r.mu.Unlock()
+
+	var start []byte
+	if n := min(size, headBytes); n > int64(known) {
+		start = make([]byte, n)
+		read, err := f.ReadAt(start, 0)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("read the start: %w", err)
+		}
+		start = start[:read]
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(start) > known {
+		t.start = start
+	}
+	if !unmatched {
+		return nil
+	}
+	t.unmatched = false
+	if i := find(r.saved, t.name, t.start, r.savedDir == r.dir); i >= 0 {
+		t.pos, t.skipping = r.saved[i].Offset, r.saved[i].Skipping
+		r.saved = slices.Delete(slices.Clone(r.saved), i, i+1)
+	}
+	return nil
+}
+
+// entry passes the entry of line, at offset pos of t, the file name, to the sink when the rules select it, and returns
 // the line's outcome; false when the sink has no room or ctx ended, so the line is read again.
-func (r *Reader) entry(ctx context.Context, logger *slog.Logger, name string, pos int64, line []byte) (Outcome, bool) {
+func (r *Reader) entry(ctx context.Context, logger *slog.Logger, t *tracked, name string, pos int64, line []byte) (Outcome, bool) {
 	e, err := Parse(line)
 	if err != nil {
 		return OutcomeInvalid, true
@@ -435,7 +609,13 @@ func (r *Reader) entry(ctx context.Context, logger *slog.Logger, name string, po
 	}
 	var o Outcome
 	if ctx.Err() == nil {
-		r.report(func() { o = r.sink(rec) })
+		r.report(func() {
+			o = r.sink(rec)
+			if o == OutcomeQueued && r.unsent != nil {
+				r.queued = append(r.queued, queuedEntry{file: t, pos: pos})
+				r.trim()
+			}
+		})
 	}
 	return o, o != ""
 }

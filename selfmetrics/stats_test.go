@@ -100,6 +100,7 @@ var _ = Describe("Stats", func() {
 		stats.LogFiles(2)
 		stats.LogLagBytes(10)
 		stats.LogReadError()
+		stats.StateSaveError()
 
 		got := collect()
 		optional := []string{"error.type", "http.response.status_code"}

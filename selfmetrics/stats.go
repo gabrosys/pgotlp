@@ -113,6 +113,8 @@ type Stats struct {
 	logExported     map[pointKey]int64
 	lastLogExportOK float64
 	lastLogExportOn bool
+
+	stateSaveErrors int64
 }
 
 // NewStats returns an empty store.
@@ -328,6 +330,13 @@ func (s *Stats) LogReadError() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.logReadErrors++
+}
+
+// StateSaveError counts one failed save of the state file.
+func (s *Stats) StateSaveError() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stateSaveErrors++
 }
 
 // LogDropped adds n to the server log records dropped for a reason.
@@ -634,6 +643,10 @@ func (s *Stats) points(name string) ([]point, bool) {
 	case "pgotlp_last_log_export_success_timestamp_seconds":
 		if s.lastLogExportOn {
 			out = append(out, point{value: s.lastLogExportOK})
+		}
+	case "pgotlp_state_save_errors_total":
+		if s.stateSaveErrors > 0 {
+			out = append(out, point{value: float64(s.stateSaveErrors)})
 		}
 	default:
 		return nil, false
