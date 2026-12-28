@@ -1,4 +1,5 @@
-// Package state keeps the engine's state file: how far the server log was sent, so a later process goes on from there.
+// Package state keeps the engine's state file: how far the events and the server log were sent, so a later process goes
+// on from there.
 package state
 
 import (
@@ -11,6 +12,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/gabrosys/pgotlp/events"
 	"github.com/gabrosys/pgotlp/internal/clock"
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/serverlog"
@@ -28,7 +30,8 @@ const (
 
 // State is the content of the state file. The zero value is a first start.
 type State struct {
-	Logs *serverlog.Positions `json:"logs,omitempty"` // nil when no position is known
+	Events *events.Windows      `json:"events,omitempty"` // nil when no window is known
+	Logs   *serverlog.Positions `json:"logs,omitempty"`   // nil when no position is known
 }
 
 // file is a State as it is stored.

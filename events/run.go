@@ -3,9 +3,10 @@ package events
 import (
 	"cmp"
 	"container/heap"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"hash/maphash"
+	"hash"
 	"maps"
 	"slices"
 	"time"
@@ -19,9 +20,6 @@ import (
 
 	"github.com/gabrosys/pgotlp/settings"
 )
-
-// seed keys the row hashes; per process, so the sets die with it.
-var seed = maphash.MakeSeed()
 
 // Run is one run of an event query on one database: the window it reads and the records it made.
 type Run struct {
@@ -37,6 +35,8 @@ type Run struct {
 	from    time.Time // the end of the last finished window
 	cut     bool      // Upper is earlier than the server's now()
 	stopped bool      // too many rows outside the window stopped the run
+	hashKey [keySize]byte
+	queued  []queuedRow // the row of each of Records, set by End
 
 	kept  rowHeap // the oldest rows read that prev lacks, dropped ones included; a heap once left is set
 	left  bool    // rows stay behind
@@ -50,6 +50,9 @@ type Run struct {
 	ts      int // the index of the timestamp column
 	outside int // the rows read without an event time in the window
 	bytes   int // the sizes of the records in kept
+	sha     hash.Hash
+	head    []byte            // what every row's hash begins with: the key and the column names
+	buf     [sha256.Size]byte // scratch space of hash
 }
 
 // row is a row that a run read.
@@ -108,6 +111,11 @@ func (r *Run) Columns(m *pgtype.Map, fields []pgconn.FieldDescription, l setting
 	}
 	l.MaxBytesPerRun = min(l.MaxBytesPerRun, l.MaxQueuedBytes) // so an empty queue takes any run
 	r.limits, r.convert, r.typeMap, r.fields = l, convert, m, fields
+	r.sha = sha256.New()
+	r.head = binary.AppendUvarint(r.hashKey[:], uint64(len(fields)))
+	for _, f := range fields {
+		r.head = append(binary.AppendUvarint(r.head, uint64(len(f.Name))), f.Name...)
+	}
 	return nil
 }
 
@@ -191,9 +199,11 @@ func (r *Run) End() {
 	if r.left {
 		slices.SortFunc(r.kept, func(a, b row) int { return cmp.Compare(a.at, b.at) })
 	}
+	j := &job{r.Key, r.def.Fingerprint}
 	for i := range r.kept {
 		if rec := r.kept[i].rec; rec != nil {
 			r.Records = append(r.Records, *rec)
+			r.queued = append(r.queued, queuedRow{job: j, hash: r.kept[i].hash, at: r.kept[i].at})
 			r.kept[i].rec = nil
 		}
 	}
@@ -270,23 +280,20 @@ func (r *Run) eventTime(src []byte) (at time.Time, ok bool, err error) {
 	return t.Time.UTC(), true, nil
 }
 
-// hash covers every column name and raw value of a row, each with its length. maphash.Hash writes never fail.
+// hash returns the first 64 bits of a SHA-256 over the key, every column name and every raw value of a row, each with its
+// length. Without the key nobody can build a row with the hash of another one. Writes to a hash.Hash never fail.
 func (r *Run) hash(raw [][]byte) uint64 {
-	var h maphash.Hash
-	h.SetSeed(seed)
-	var n [binary.MaxVarintLen64]byte
-	for i, v := range raw {
-		_, _ = h.Write(binary.AppendUvarint(n[:0], uint64(len(r.fields[i].Name))))
-		_, _ = h.WriteString(r.fields[i].Name)
+	r.sha.Reset()
+	_, _ = r.sha.Write(r.head)
+	for _, v := range raw {
 		if v == nil {
-			_ = h.WriteByte(0)
+			_, _ = r.sha.Write(append(r.buf[:0], 0))
 			continue
 		}
-		_ = h.WriteByte(1)
-		_, _ = h.Write(binary.AppendUvarint(n[:0], uint64(len(v))))
-		_, _ = h.Write(v)
+		_, _ = r.sha.Write(binary.AppendUvarint(append(r.buf[:0], 1), uint64(len(v))))
+		_, _ = r.sha.Write(v)
 	}
-	return h.Sum64()
+	return binary.BigEndian.Uint64(r.sha.Sum(r.buf[:0]))
 }
 
 // record converts one row whose event time is at, and returns the length of its body's JSON encoding.

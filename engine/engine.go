@@ -90,8 +90,8 @@ type Options struct {
 	Queries queries.UserQueries
 	// ReservedPrefixes disables a query with a metric name that starts with one of them, as for pgotlp_.
 	ReservedPrefixes []string
-	// StateFile is the path of the file that holds how far the server log was sent, so that a later Run goes on from
-	// there. The process must be able to write its directory, and one file belongs to one engine. Empty means none:
+	// StateFile is the path of the file that holds how far the events and the server log were sent, so that a later Run
+	// goes on from there. The process must be able to write its directory, and one file belongs to one engine. Empty means none:
 	// the engine writes nothing to disk, and a restart begins anew.
 	StateFile string
 }
@@ -139,15 +139,18 @@ func (e *engine) openState(ctx context.Context) {
 	if e.stateFile == "" {
 		return
 	}
-	saved := state.Load(ctx, e.stateFile).Logs
-	e.savedLogs = saved
-	e.setPositions(func() *serverlog.Positions { return saved })
+	saved := state.Load(ctx, e.stateFile)
+	if saved.Events != nil {
+		e.plan.windows = saved.Events
+	}
+	e.savedLogs = saved.Logs
+	e.setPositions(func() *serverlog.Positions { return saved.Logs })
 	e.saver = state.NewSaver(ctx, e.stateFile, e.state, e.stats.StateSaveError)
 }
 
 // state returns what the state file holds now.
 func (e *engine) state() state.State {
-	var s state.State
+	s := state.State{Events: e.plan.windows}
 	if positions := e.positions.Load(); positions != nil {
 		s.Logs = (*positions)()
 	}
@@ -160,6 +163,11 @@ func (e *engine) setPositions(positions func() *serverlog.Positions) { e.positio
 func (e *engine) forgetPositions() {
 	e.savedLogs = nil
 	e.positions.Store(nil)
+	e.save()
+}
+
+// save asks for a save of the state file; without one it does nothing.
+func (e *engine) save() {
 	if e.saver != nil {
 		e.saver.Wake()
 	}
@@ -355,7 +363,10 @@ func newEngine(ctx context.Context, o Options, gather func(context.Context, sett
 	}
 
 	e.sched = scheduler.New(e.newRand(), e.runJob, e.skipped, e.closeIdle)
-	e.plan = newReplanner(o.Config, o.ReservedPrefixes, o.Queries, e.stats, e.store, &e.errs, &e.eventErrs, e.sched.Update)
+	e.plan = newReplanner(o.Config, o.ReservedPrefixes, o.Queries, e.stats, e.store, &e.errs, &e.eventErrs, func(p planner.Plan) {
+		e.sched.Update(p)
+		e.save() // the plan can drop windows
+	})
 	return e, nil
 }
 
@@ -675,9 +686,7 @@ func (e *engine) setLogs(ctx context.Context, s settings.Settings, res *resource
 		next.pipeline = newLogPipeline(res)
 		stopRun(&e.logLoop)
 		loop := newLogLoop(next.queue, exp, e.newRand(), e.stats, l.ExportInterval, l.MaxRecordsPerRequest)
-		if e.saver != nil {
-			loop.AfterTick(e.saver.Wake)
-		}
+		loop.AfterTick(e.save)
 		e.logLoop = goRun(ctx, "run the logs export loop", loop.Run)
 	}
 	e.logs.Store(next)
@@ -747,6 +756,7 @@ func (e *engine) setEvents(ctx context.Context, s settings.Settings, res *resour
 	ev := s.Events
 	if ev == nil {
 		e.stopEvents()
+		e.plan.windows.SetUnsent(nil)
 		return
 	}
 	next := &eventSink{limits: ev.Limits}
@@ -755,11 +765,15 @@ func (e *engine) setEvents(ctx context.Context, s settings.Settings, res *resour
 		next.queue.SetMaxBytes(ev.Limits.MaxQueuedBytes)
 	} else {
 		next.queue = export.NewEventQueue(ev.Limits.MaxQueuedBytes, e.stats)
+		if e.saver != nil {
+			e.plan.windows.SetUnsent(next.queue.Len)
+		}
 	}
 	if logExp != nil {
 		next.pipeline = newEventPipeline(res)
 		stopRun(&e.eventLoop)
 		l := newEventLoop(next.queue, logExp, e.newRand(), e.stats, ev.ExportInterval, ev.MaxRecordsPerRequest)
+		l.AfterTick(e.save)
 		e.eventLoop = goRun(ctx, "run the events export loop", l.Run)
 	}
 	e.events.Store(next)
@@ -832,6 +846,7 @@ func (e *engine) teardown() {
 	stopRun(&e.loop)
 	e.active.Store(false)
 	e.stopEvents()
+	e.plan.windows.SetUnsent(nil)
 	hadLogs := e.logReader != nil
 	e.stopLogs()
 	if hadLogs { // at a start without a configuration yet, the saved positions wait for one
@@ -890,7 +905,7 @@ func (e *engine) runJob(ctx context.Context, job planner.Job, slow bool) (held t
 	if job.Event == nil {
 		e.record(ctx, exec.Run(ctx, job), executor.RunTimeout(r.limits))
 	} else if sink := e.events.Load(); sink != nil {
-		e.recordEvent(ctx, exec.RunEvent(ctx, job, &e.plan.windows, sink.limits), sink)
+		e.recordEvent(ctx, exec.RunEvent(ctx, job, e.plan.windows, sink.limits), sink)
 	}
 	// A reload during the run may have changed the number of connections.
 	if r := e.currentRunner(); r != nil && r.spec.postgres.MaxConnections == 1 {

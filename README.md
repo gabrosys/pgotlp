@@ -16,6 +16,7 @@ pgotlp is pre-release. The API can change before v1.
 - [Server log](#server-log) entries from `jsonlog` files, selected by severity, SQLSTATE, backend type, database, user, application name or message
 - Push over OTLP/HTTP or OTLP/gRPC, with TLS
 - Hot reload of settings and query files; an invalid change keeps the last valid configuration
+- [Going on after a restart](#going-on-after-a-restart): with a state file, events and server log entries written while the process was down are sent when it is back
 - [Settings from any store](#settings-from-your-own-store), not only files
 - [Metrics of your own](#metrics-of-your-own) exported with the query results
 - Read-only transactions with statement and lock timeouts; nothing runs under a superuser role
@@ -135,6 +136,25 @@ logs:
 ```
 
 pgotlp reads the files without a database connection, so it also gets the entries written while the server refuses connections. The string literal after `PASSWORD` or `SSLPASSWORD`, the value of `password=` or `sslpassword=` in a connection string and the password of a `postgresql://` or `postgres://` URI are replaced with `xxxxx`. A password in any other text is sent as written; `logs.dropFields` leaves out whole fields.
+
+### Going on after a restart
+
+Without a state file, a restart begins anew: log entries and most rows written while the process was down are not sent. `Options.StateFile` names a file where pgotlp saves how far the collector took the events and the server log:
+
+```go
+err := engine.Run(ctx, engine.Options{
+	Config:    engine.FileConfig("pgotlp.yaml"),
+	StateFile: "/var/lib/myapp/pgotlp-state.json",
+})
+```
+
+After a stop, a crash or a kill, the next `Run` goes on from there, however long the process was down. What the collector accepted after the last save, at most one export interval ago, is sent again. Rows deleted and log files removed in the meantime are lost.
+
+- The process must be able to write to the directory: a save writes a temporary file and renames it. In a container, put it on a volume that outlives the container.
+- Give each engine a file of its own.
+- The file holds no rows and no log entries, and its mode is `0600`.
+- A file that can't be read or written stops nothing. pgotlp logs it and counts failed saves in `pgotlp_state_save_errors_total`.
+- An event query whose definition changed begins anew.
 
 ### Settings from your own store
 

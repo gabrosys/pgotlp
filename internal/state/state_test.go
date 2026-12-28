@@ -3,6 +3,7 @@ package state_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -114,6 +115,30 @@ var _ = Describe("The state file", func() {
 			s.Wake()
 			s.Close()
 			Expect(syncs.Load()).To(Equal(int32(1)))
+		})
+	})
+
+	Describe("The bounds of the saved windows", func() {
+		const window = `{"query":"ev","database":"app","fingerprint":"f","lower":"2026-01-02T03:04:05Z","span":%d}`
+		content := func(span int) string {
+			return fmt.Sprintf(`{"version":1,"events":{"key":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","windows":[`+window+`]}}`, span)
+		}
+
+		It("load and save the windows unchanged", func() {
+			write(path, content(5))
+			set(state.Load(ctx, path))
+			Expect(rec.Lines()).To(BeEmpty())
+			state.NewSaver(ctx, path, snapshot, failed).Close()
+			data, err := os.ReadFile(path) //nolint:gosec // the test's own file
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(data)).To(Equal(content(5)))
+		})
+
+		It("load as no state with one warning when a window is damaged", func() {
+			write(path, content(-5))
+			Expect(state.Load(ctx, path)).To(Equal(state.State{}))
+			Expect(lines(rec, "level=WARN")).To(Equal(1))
+			Expect(rec.Lines()).To(HaveLen(1))
 		})
 	})
 

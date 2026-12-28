@@ -19,6 +19,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/gabrosys/pgotlp/engine"
+	"github.com/gabrosys/pgotlp/events"
+	"github.com/gabrosys/pgotlp/planner"
+	"github.com/gabrosys/pgotlp/queries"
+	"github.com/gabrosys/pgotlp/sources"
 	"github.com/gabrosys/pgotlp/test/otlptest"
 )
 
@@ -137,6 +141,77 @@ var _ = Describe("The server log after a restart", func() {
 	})
 })
 
+var _ = Describe("Saved windows wait for the first plan", func() {
+	ev := sources.EventQuery{Query: "SELECT now() AS ts WHERE $1::timestamptz < $2", TimestampColumn: "ts", Interval: 30 * time.Second, Tolerance: 5 * time.Second}
+	fingerprint := events.Define("ev", ev, queries.Options{}).Fingerprint
+	saved := func(databases ...string) string {
+		windows := make([]string, len(databases))
+		for i, db := range databases {
+			windows[i] = fmt.Sprintf(`{"query":"ev","database":%q,"fingerprint":%q,"lower":"2026-01-02T01:00:00Z"}`, db, fingerprint)
+		}
+		return fmt.Sprintf(`{"version":1,"events":{"key":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","windows":[%s]}}`, strings.Join(windows, ","))
+	}
+	var stateFile string
+	BeforeEach(func() {
+		stateFile = filepath.Join(GinkgoT().TempDir(), "state.json")
+		Expect(os.WriteFile(stateFile, []byte(saved("gone", "postgres")), 0o600)).To(Succeed())
+	})
+	content := func() string {
+		data, err := os.ReadFile(stateFile) //nolint:gosec // the test's own file
+		Expect(err).NotTo(HaveOccurred())
+		return string(data)
+	}
+	run := func(facts factsFunc, change func(*memConfig)) *harness {
+		return runWith(func(url string) *memConfig {
+			files := httpFiles()
+			files["/mem/events.yaml"] = fmt.Sprintf("ev:\n  query: %q\n  timestampColumn: ts\n  interval: 30s\n  tolerance: 5s\n", ev.Query)
+			c := newMemConfig(eventsSettings(url), files)
+			change(c)
+			return c
+		}, facts, runOptions{stateFile: stateFile})
+	}
+	unchanged := func(*memConfig) {}
+
+	It("which keeps those it has and drops the others", func() {
+		h := run(primary, unchanged)
+		h.advance(func() bool { return h.logged(`msg="plan updated"`) == 1 })
+		Eventually(content).Should(Equal(saved("postgres")))
+		h.stopEngine()
+		Expect(content()).To(Equal(saved("postgres")))
+	})
+
+	It("while PostgreSQL can't be reached", func() {
+		h := run(unreachable, unchanged)
+		h.advance(func() bool { return len(h.roundTimes()) >= 3 })
+		h.stopEngine()
+		Expect(content()).To(Equal(saved("gone", "postgres")))
+	})
+
+	It("while the role is a superuser", func() {
+		h := run(func(context.Context, int) (planner.Facts, error) {
+			return planner.Facts{Checks: map[string]bool{"superuser": true}}, fmt.Errorf("gather facts: %w", planner.ErrSuperuser)
+		}, unchanged)
+		h.advance(func() bool { return h.logged("query failed") == 1 && len(h.roundTimes()) >= 2 })
+		h.stopEngine()
+		Expect(content()).To(Equal(saved("gone", "postgres")))
+	})
+
+	It("while there is no configuration", func() {
+		h := run(primary, func(c *memConfig) { c.noConfig = "not there yet" })
+		Eventually(func() int { return h.logged("no configuration") }).Should(Equal(1))
+		h.stopEngine()
+		Expect(content()).To(Equal(saved("gone", "postgres")))
+	})
+
+	It("and are gone from the file once the events are removed", func() {
+		h := run(primary, unchanged)
+		h.advance(func() bool { return h.logged(`msg="plan updated"`) == 1 })
+		h.cfg.set(func() { h.cfg.doc = fastSettings(h.srv.URL) })
+		h.change()
+		Eventually(content).Should(Equal(saved()))
+	})
+})
+
 var _ = Describe("A state file that fails to save", func() {
 	It("stops no entry, is logged once and counted", func() {
 		dir := GinkgoT().TempDir()
@@ -223,6 +298,10 @@ var _ = Describe("A killed engine loses no log entry", func() {
 		appendEntry(filepath.Join(dir, "pg-1.json"), "LOG", "old")
 		cmd := start()
 		Eventually(func() []string { return names(home) }).WithTimeout(20 * time.Second).Should(ContainElement("state.json"))
+		Eventually(func() (string, error) {
+			data, err := os.ReadFile(filepath.Join(home, "state.json")) //nolint:gosec // the test's own file
+			return string(data), err
+		}).WithTimeout(20 * time.Second).Should(ContainSubstring(`"logs"`))
 
 		var file atomic.Pointer[string]
 		rotate := func(name string) { p := filepath.Join(dir, name); file.Store(&p) }

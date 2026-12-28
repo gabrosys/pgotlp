@@ -65,7 +65,7 @@ type replanner struct {
 	eventPlanned   map[events.Key]string   // the fingerprint of each planned event job
 	eventSensitive map[string]bool         // sensitive, for the event queries
 
-	windows events.Windows // the window state of each planned event job
+	windows *events.Windows // the window state of each planned event job
 
 	read sources.ReadFile // reads each file once during a reload, and with cfg outside one
 }
@@ -76,7 +76,7 @@ func newReplanner(
 ) *replanner {
 	return &replanner{
 		cfg: cfg, reserved: reserved, builtin: builtin, stats: stats, store: store, errs: errs, eventErrs: eventErrs, update: update,
-		read: cfg.ReadFile,
+		read: cfg.ReadFile, windows: &events.Windows{},
 	}
 }
 
@@ -374,7 +374,10 @@ func (r *replanner) setPlanned(p, ev planner.Plan) {
 		planned[snapshot.Key{Query: j.Query, Database: j.Database}] = j.Fingerprint
 		keep[selfmetrics.QueryDatabase{Query: j.Query, Database: j.Database}] = true
 	}
-	eventPlanned := make(map[events.Key]string, len(ev.Jobs))
+	var eventPlanned map[events.Key]string // nil without facts, so the saved windows wait for a plan
+	if r.facts != nil {
+		eventPlanned = make(map[events.Key]string, len(ev.Jobs))
+	}
 	eventKeep := make(map[selfmetrics.QueryDatabase]bool, len(ev.Jobs))
 	for _, j := range ev.Jobs {
 		eventPlanned[events.Key{Query: j.Query, Database: j.Database}] = j.Fingerprint

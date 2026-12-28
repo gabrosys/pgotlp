@@ -61,7 +61,7 @@ func RunWithHooks(
 		return err
 	}
 	if windows != nil {
-		windows(&e.plan.windows)
+		windows(e.plan.windows)
 	}
 	if queue != nil {
 		queue(func() (any, func([]events.Record) bool) {
@@ -560,6 +560,7 @@ func SkippedEventRun(ctx context.Context, job planner.Job, upper time.Time) (bef
 	e.swapPool(ctx, s)
 	defer e.teardown()
 	e.setEvents(ctx, s, nil, nil)
+	e.plan.facts = &planner.Facts{}
 	e.plan.setPlanned(planner.Plan{}, planner.Plan{Jobs: []planner.Job{job}})
 	key := events.Key{Query: job.Query, Database: job.Database}
 	run := e.plan.windows.Begin(key, job.Event, upper, upper)
@@ -698,6 +699,7 @@ func RecordEvent(
 	e.events.Load().pipeline = newEventPipeline(resource.Empty())
 	defer e.teardown()
 	plan := planner.Plan{Jobs: []planner.Job{job}}
+	e.plan.facts = &planner.Facts{}
 	e.plan.setPlanned(planner.Plan{}, plan)
 	key := events.Key{Query: job.Query, Database: job.Database}
 	first := e.plan.windows.Begin(key, job.Event, upper, upper)

@@ -37,6 +37,13 @@ func (q *memQueue) Enqueue(records []events.Record) bool {
 	return true
 }
 
+// len returns how many records are queued.
+func (q *memQueue) len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.records)
+}
+
 // take returns the records queued since the last take.
 func (q *memQueue) take() []events.Record {
 	q.mu.Lock()
