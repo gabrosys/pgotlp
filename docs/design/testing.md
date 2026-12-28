@@ -21,7 +21,9 @@ The queries parser is also fuzzed (`queries/fuzz_test.go`).
 
 ## Integration tests
 
-Build tag `integration`, run by `make test-integration`. `test/pgtest` starts the official `postgres` image in a container through testcontainers-go, as the `postgres` OS user with a data directory that user owns. `PG_MAJOR=18` (the default) picks 18.7 and `PG_MAJOR=19` picks 19.0, each pinned by digest (`Makefile`). Specs that depend on the server version read it from the server. Integration tests keep the real clock. They cover:
+Build tag `integration`, in files named `*_integration_test.go`. `make test-integration` runs only those specs and the `Example`; the unit specs run in `make test`. `test/pgtest` starts the official `postgres` image in a container through testcontainers-go, as the `postgres` OS user with a data directory that user owns. `PG_MAJOR=18` (the default) picks 18.7 and `PG_MAJOR=19` picks 19.0, each pinned by digest (`Makefile`). The test server is not crash-safe: initdb skips its sync, and `fsync`, `synchronous_commit` and `full_page_writes` are off. No spec crashes the server. Specs that depend on the server version read it from the server. Integration tests keep the real clock.
+
+The Ginkgo CLI, a `tool` of `go.mod`, runs the specs of `engine` and `internal/pg` in parallel processes. Each process starts a server of its own, because specs change roles, stop the server and count its sessions. `INTEGRATION_SHARD=engine`, `pg` or `rest` runs one share of the packages; without it, `make test-integration` runs all three. The integration tests cover:
 
 - reference queries under a `pg_monitor`-only role;
 - statement and lock timeouts, the row and series caps, and read-only transactions;
@@ -40,7 +42,8 @@ Build tag `integration`, run by `make test-integration`. `test/pgtest` starts th
 
 GitHub Actions, with every action pinned by SHA and a `# vX.Y.Z` comment naming its release (`.github/workflows/ci.yml`):
 
-- test: `make build test-integration` on PostgreSQL 18 and 19;
+- unit: `make build test`, once;
+- integration: `make test-integration` on PostgreSQL 18 and 19, each split into the three shards `engine`, `pg` and `rest`, one job each;
 - lint: `go mod tidy -diff`, `golangci-lint config verify` and golangci-lint v2, actionlint, shellcheck on `hack/*.sh`, and `govulncheck` with the `integration` tag; then `git status --porcelain` must be empty;
 - the generate check: `make generate` leaves no diff in `docs/self-metrics.md`.
 
