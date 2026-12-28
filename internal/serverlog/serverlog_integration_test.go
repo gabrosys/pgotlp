@@ -250,7 +250,7 @@ var _ = Describe("The server log of PostgreSQL", func() {
 		Expect(bodies(srv)).To(Equal([]string{"msg-match"}))
 	})
 
-	It("password redacted", func(ctx SpecContext) {
+	It("redacts the password of ALTER ROLE in the body and every attribute", func(ctx SpecContext) {
 		srv := runEngine("    - message: \"^statement: ALTER ROLE\"\n")
 		Expect(server.Exec(ctx, "ALTER ROLE r PASSWORD 'Secr3t'")).To(Succeed())
 		receives(srv, "statement: ALTER ROLE r PASSWORD xxxxx")
@@ -262,7 +262,7 @@ var _ = Describe("The server log of PostgreSQL", func() {
 		}
 	})
 
-	It("rotation", func(ctx SpecContext) {
+	It("loses no entry across pg_rotate_logfile()", func(ctx SpecContext) {
 		srv := runEngine("    - message: ^rot-[0-9]+$\n")
 		raise := func(from int) {
 			GinkgoHelper()
@@ -290,7 +290,7 @@ var _ = Describe("The server log of PostgreSQL", func() {
 		Consistently(func() []string { return bodies(srv) }).WithTimeout(2 * time.Second).Should(Equal(want))
 	})
 
-	It("record shape", func(ctx SpecContext) {
+	It("maps the time, severity, database and statement of an entry onto the record", func(ctx SpecContext) {
 		srv := runEngine("    - sqlstates: [\"22012\"]\n")
 		Expect(server.ExecIn(ctx, "app", "SELECT 1/0 AS shape")).NotTo(Succeed())
 		receives(srv, divisionByZero)

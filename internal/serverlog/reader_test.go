@@ -238,7 +238,7 @@ func (h *harness) run() (stop func()) {
 	}()
 	stop = sync.OnceFunc(func() {
 		cancel()
-		// A stuck poll holds Run for the real stopWait of 2 s; the rest is room for a loaded machine.
+		// A stuck poll holds Run for stopWait; the rest is room for a loaded machine.
 		Eventually(done).WithTimeout(10 * time.Second).Should(BeClosed())
 	})
 	DeferCleanup(stop)
@@ -374,7 +374,7 @@ func openFDs() []syscall.Stat_t {
 }
 
 var _ = Describe("Reader", func() {
-	It("starts at the end", func() {
+	It("starts a file that exists at the start at its end", func() {
 		h := newHarness(nil)
 		h.add("a.json", "old")
 		h.poll()
@@ -385,7 +385,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"new"}))
 	})
 
-	It("new file from 0", func() {
+	It("reads a file that appears later from its start", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.add("a.json", "one", "two")
@@ -393,7 +393,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"one", "two"}))
 	})
 
-	It("oldest first", func() {
+	It("reads the files oldest modification time first", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.add("a.json", "a1", "a2")
@@ -416,7 +416,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"1", "2"}))
 	})
 
-	It("rename keeps position", func() {
+	It("keeps the position of a renamed file", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.add("a.json", "one")
@@ -428,7 +428,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"one", "two"}))
 	})
 
-	It("truncation", func() {
+	It("reads a truncated file again from its start", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.add("a.json", "one", "two")
@@ -439,7 +439,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"one", "two", "three"}))
 	})
 
-	It("maxFiles", func() {
+	It("reads only the newest maxFiles files", func() {
 		h := newHarness(func(l *settings.Logs) { l.Limits.MaxFiles = 2 })
 		h.poll()
 		for i, name := range []string{"x.json", "y.json", "z.json"} {
@@ -451,7 +451,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.stats.Files()).To(Equal(2))
 	})
 
-	It("partial line", func() {
+	It("waits for the end of a partial line", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.write("a.json", `{"message":"a"`)
@@ -462,7 +462,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"a"}))
 	})
 
-	It("too large", func() {
+	It("skips a line over maxLineBytes as too_large and reads the next", func() {
 		h := newHarness(func(l *settings.Logs) { l.Limits.MaxLineBytes = 1024 })
 		h.poll()
 		h.add("a.json", sized(1025), "next", sized(1024))
@@ -471,7 +471,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.stats.Lines()).To(HaveKeyWithValue(serverlog.OutcomeTooLarge, 1))
 	})
 
-	It("maxBytesPerPoll", func() {
+	It("reads at most maxBytesPerPoll in one poll and the rest in the next", func() {
 		h := newHarness(func(l *settings.Logs) {
 			l.Limits.MaxLineBytes = 1024
 			l.Limits.MaxBytesPerPoll = 64 << 10
@@ -507,7 +507,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal(want))
 	})
 
-	It("full queue pauses", func() {
+	It("pauses while the queue is full and goes on where it stopped", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.add("a.json", "one", "two", "three")
@@ -525,7 +525,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.stats.Lag()).To(BeZero())
 	})
 
-	It("record too large for the queue", func() {
+	It("drops a record larger than the queue and reads the next", func() {
 		h := newHarness(nil)
 		h.sink.maxBytes = 2000
 		h.poll()
@@ -538,7 +538,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.stats.Lag()).To(BeZero())
 	})
 
-	It("reload keeps reading new files from 0", func() {
+	It("reads a file that appears after a reload from its start", func() {
 		h := newHarness(nil)
 		h.add("a.json", "old")
 		h.poll()
@@ -560,7 +560,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"a"}))
 	})
 
-	It("missing directory", func() {
+	It("warns once while the directory is missing and reads it once it exists", func() {
 		h := newHarness(nil)
 		Expect(os.Remove(h.dir)).To(Succeed())
 		for range 3 {
@@ -574,7 +574,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"one"}))
 	})
 
-	It("FIFO", func() {
+	It("skips a FIFO without blocking", func() {
 		h := newHarness(nil)
 		h.poll()
 		Expect(syscall.Mkfifo(h.path("p.json"), 0o600)).To(Succeed())
@@ -589,7 +589,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"one"}))
 	})
 
-	It("FIFO swapped in after the listing", func() {
+	It("skips a FIFO swapped in after the listing without blocking", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.add("a.json", "one")
@@ -615,7 +615,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Calls()).To(BeZero())
 	})
 
-	It("outside root", func() {
+	It("reads nothing through a symlink that leaves the directory", func() {
 		h := newHarness(nil)
 		outside := filepath.Join(filepath.Dir(h.dir), "x.json")
 		h.poll()
@@ -627,7 +627,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(BeEmpty())
 	})
 
-	It("no descriptor held", func() {
+	It("holds no file descriptor between polls", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.add("a.json", "a")
@@ -660,7 +660,7 @@ var _ = Describe("Reader", func() {
 		Expect(held()).To(BeFalse())
 	})
 
-	It("no entry in logs", func() {
+	It("logs no entry text for an invalid line, a line too large or a file it cannot read", func() {
 		h := newHarness(func(l *settings.Logs) { l.Limits.MaxLineBytes = 1024 })
 		h.poll()
 		h.write("a.json", `{"message":"SECRET-xyz" x}`+"\n")
@@ -675,7 +675,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.logs.String()).NotTo(ContainSubstring("SECRET-xyz"))
 	})
 
-	It("panic recovered", func() {
+	It("recovers from a panic of the sink, logs it once and goes on", func() {
 		safe.Reset()
 		h := newHarness(nil)
 		ctx, cancel := context.WithCancel(h.ctx)
@@ -698,7 +698,7 @@ var _ = Describe("Reader", func() {
 		Expect(strings.Count(h.logs.String(), "recovered from a panic")).To(Equal(1))
 	})
 
-	It("line outcomes", func() {
+	It("counts each line by its outcome", func() {
 		h := newHarness(func(l *settings.Logs) {
 			l.Limits.MaxLineBytes = 1024
 			l.Exclude = []settings.LogRule{{ApplicationNames: []string{"skip"}}}
@@ -716,7 +716,7 @@ var _ = Describe("Reader", func() {
 		}))
 	})
 
-	It("pattern", func() {
+	It("reads only the files that match the pattern", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.add("postgresql.log", "log")
@@ -725,7 +725,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(Equal([]string{"json"}))
 	})
 
-	It("removed file forgotten", func() {
+	It("forgets a removed file and reads it from its start when it comes back", func() {
 		h := newHarness(nil)
 		h.poll()
 		h.add("a.json", "one")
@@ -741,7 +741,7 @@ var _ = Describe("Reader", func() {
 		Expect(h.sink.Sent()).To(ContainElement("again"))
 	})
 
-	It("stop while blocked", func() {
+	It("returns from Run StopWait after stop while a poll is stuck", func() {
 		clk := clocktest.New(time.Now())
 		DeferCleanup(clock.Set(clk))
 		h := newHarness(nil)
@@ -764,13 +764,14 @@ var _ = Describe("Reader", func() {
 		cancel()
 		// The stuck poll arms no timer, so the one armed now is the wait at shutdown.
 		Eventually(clk.HasWaiters).Should(BeTrue())
-		clk.Step(serverlog.StopWait - time.Nanosecond)
+		clk.Step(serverlog.StopWait() - time.Nanosecond)
 		Consistently(done, 100*time.Millisecond).ShouldNot(BeClosed())
 		clk.Step(time.Nanosecond)
 		Eventually(done).Should(BeClosed())
 	})
 
-	It("one stuck poll at a time", func() {
+	It("keeps at most one stuck poll across restarts", func() {
+		DeferCleanup(serverlog.SetStopWait(100 * time.Millisecond))
 		h := newHarness(nil)
 		st := newStuck()
 		h.r.SetOpen(st.open)
@@ -793,6 +794,7 @@ var _ = Describe("Reader", func() {
 	})
 
 	It("stuck poll reports nothing after stop", func() {
+		DeferCleanup(serverlog.SetStopWait(100 * time.Millisecond))
 		h := newHarness(nil)
 		st := newStuck()
 		h.r.SetOpen(st.open)
@@ -809,6 +811,7 @@ var _ = Describe("Reader", func() {
 	})
 
 	It("stuck poll logs nothing and stops its file calls after stop", func() {
+		DeferCleanup(serverlog.SetStopWait(100 * time.Millisecond))
 		h := newHarness(func(l *settings.Logs) { l.Limits.MaxLineBytes = 1024 })
 		st := newStuck()
 		var opens, calls atomic.Int32
@@ -836,6 +839,7 @@ var _ = Describe("Reader", func() {
 	})
 
 	It("stuck poll delays a restarted reader", func() {
+		DeferCleanup(serverlog.SetStopWait(100 * time.Millisecond))
 		h := newHarness(nil)
 		st := newStuck()
 		h.r.SetOpen(st.open)

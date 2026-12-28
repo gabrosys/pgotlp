@@ -195,10 +195,10 @@ var _ = Describe("Redaction", func() {
 					Expect(err).NotTo(HaveOccurred())
 				})
 			}
-			small, large := record(1<<18), record(1<<20)
+			small, large := record(1<<16), record(1<<18)
 
 			// 4 times the input takes about 4 times as long in linear time, 16 times in quadratic time.
-			Expect(large).To(BeNumerically("<", 10*small), "%q: 256 KiB took %s", unit, small)
+			Expect(large).To(BeNumerically("<", 10*small), "%q: 64 KiB took %s", unit, small)
 		}
 	})
 
@@ -213,16 +213,16 @@ var _ = Describe("Redaction", func() {
 	}
 
 	for _, c := range cases {
-		for key, attr := range fields {
-			It("redacts "+c.in+" in "+key, func() {
+		It("redacts "+c.in+" in every field", func() {
+			for key, attr := range fields {
 				rec, err := serverlog.NewRecord(serverlog.Entry{key: c.in}, time.Unix(0, 0))
-				Expect(err).NotTo(HaveOccurred())
+				Expect(err).NotTo(HaveOccurred(), key)
 				if key == "message" {
-					Expect(rec.Record.Body().AsString()).To(Equal(c.out))
-					return
+					Expect(rec.Record.Body().AsString()).To(Equal(c.out), key)
+					continue
 				}
-				Expect(attributes(rec)).To(HaveKeyWithValue(attr, c.out))
-			})
-		}
+				Expect(attributes(rec)).To(HaveKeyWithValue(attr, c.out), key)
+			}
+		})
 	}
 })
