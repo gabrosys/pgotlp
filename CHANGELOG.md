@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/gabrosys/pgotlp/compare/v0.4.0...v0.5.0) (2026-12-28)
+
+
+### Features
+
+* **settings:** keep connections open, opt-in ([#21](https://github.com/gabrosys/pgotlp/issues/21)) ([e0e62a6](https://github.com/gabrosys/pgotlp/commit/e0e62a62058773e6c7ac1c802f1c2ec2c9e9dc98))
+
 ## [0.4.0](https://github.com/gabrosys/pgotlp/compare/v0.3.1...v0.4.0) (2026-12-27)
 
 
