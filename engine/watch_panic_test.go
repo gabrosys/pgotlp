@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/gabrosys/pgotlp/engine"
+	"github.com/gabrosys/pgotlp/internal/logtest"
 	"github.com/gabrosys/pgotlp/settings"
 )
 
@@ -28,23 +29,6 @@ func (c brokenWatch) Watch(context.Context, func() []string, func()) error {
 	return errors.New("the watch broke")
 }
 
-// panicAt is a log handler that panics at the message msg.
-type panicAt struct {
-	slog.Handler
-	msg string
-}
-
-func (panicAt) Enabled(context.Context, slog.Level) bool { return true }
-
-func (p panicAt) Handle(_ context.Context, r slog.Record) error {
-	if r.Message == p.msg {
-		panic("the log handler broke")
-	}
-	return nil
-}
-func (p panicAt) WithAttrs([]slog.Attr) slog.Handler { return p }
-func (p panicAt) WithGroup(string) slog.Handler      { return p }
-
 var _ = It("Run survives a log handler that panics when the watch of the configuration fails", func(ctx SpecContext) {
 	calls := new(atomic.Int32)
 	runCtx, cancel := context.WithCancel(ctx)
@@ -52,7 +36,7 @@ var _ = It("Run survives a log handler that panics when the watch of the configu
 	go func() {
 		done <- engine.Run(runCtx, engine.Options{
 			Config: brokenWatch{calls: calls},
-			Logger: slog.New(panicAt{Handler: slog.DiscardHandler, msg: "watch the configuration"}),
+			Logger: slog.New(logtest.PanicAt("watch the configuration", nil)),
 		})
 	}()
 	Eventually(calls.Load).WithTimeout(20 * time.Second).Should(BeNumerically(">=", 2))

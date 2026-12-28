@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
+	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
 
 	"github.com/gabrosys/pgotlp/engine"
 	"github.com/gabrosys/pgotlp/export"
@@ -37,12 +39,10 @@ import (
 var server *pgtest.Postgres
 
 var _ = BeforeSuite(func(ctx SpecContext) {
-	image := os.Getenv("POSTGRES_IMAGE")
-	Expect(image).NotTo(BeEmpty(), "POSTGRES_IMAGE must name the PostgreSQL image (make test-integration sets it)")
 	export.ClearEnv()
 
 	var err error
-	server, err = pgtest.Start(ctx, image)
+	server, err = pgtest.StartFromEnv(ctx)
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(func(ctx SpecContext) {
 		Expect(server.Terminate(ctx)).To(Succeed())
@@ -487,15 +487,7 @@ func requestsSince(srv *otlptest.Server, since time.Time, name string) (total, w
 			continue
 		}
 		total++
-		found := false
-		for _, rm := range req.Metrics.GetResourceMetrics() {
-			for _, sm := range rm.GetScopeMetrics() {
-				for _, m := range sm.GetMetrics() {
-					found = found || m.GetName() == name
-				}
-			}
-		}
-		if found {
+		if slices.ContainsFunc(otlptest.MetricsOf(req), func(m *metricpb.Metric) bool { return m.GetName() == name }) {
 			with++
 		}
 	}
@@ -887,14 +879,8 @@ events:
 
 		eventNames := func() []string {
 			var names []string
-			for _, req := range srv.Requests() {
-				for _, rl := range req.Logs.GetResourceLogs() {
-					for _, sl := range rl.GetScopeLogs() {
-						for _, r := range sl.GetLogRecords() {
-							names = append(names, r.GetEventName())
-						}
-					}
-				}
+			for _, r := range otlptest.LogRecordsOf(srv.Requests()...) {
+				names = append(names, r.GetEventName())
 			}
 			return names
 		}

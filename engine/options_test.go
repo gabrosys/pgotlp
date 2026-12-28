@@ -17,6 +17,7 @@ import (
 
 	"github.com/gabrosys/pgotlp/engine"
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/settings"
@@ -144,14 +145,9 @@ var _ = Describe("Options.Extra", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		var names []string
-		for _, sm := range rm.ScopeMetrics {
-			if sm.Scope.Name != export.ScopeName {
-				continue
-			}
-			for _, m := range sm.Metrics {
-				if g, ok := m.Data.(metricdata.Gauge[float64]); ok && len(g.DataPoints) > 0 {
-					names = append(names, m.Name)
-				}
+		for _, m := range metrictest.Metrics(rm, export.ScopeName) {
+			if g, ok := m.Data.(metricdata.Gauge[float64]); ok && len(g.DataPoints) > 0 {
+				names = append(names, m.Name)
 			}
 		}
 		Expect(names).To(ContainElements("q_n", "extra_gauge"))

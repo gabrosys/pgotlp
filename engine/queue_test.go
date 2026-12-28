@@ -14,6 +14,7 @@ import (
 
 	"github.com/gabrosys/pgotlp/engine"
 	"github.com/gabrosys/pgotlp/events"
+	testfixture "github.com/gabrosys/pgotlp/test/fixture"
 )
 
 // column is a result column: its name, type and the text value of row i.
@@ -86,15 +87,6 @@ func eventRecords(m *pgtype.Map, cols []column, first, n int) []events.Record {
 	return recs
 }
 
-// heapAlloc is the heap in use; the second GC empties the sync.Pool victim caches.
-func heapAlloc() uint64 {
-	runtime.GC()
-	runtime.GC()
-	var s runtime.MemStats
-	runtime.ReadMemStats(&s)
-	return s.HeapAlloc
-}
-
 var _ = Describe("The event queue's memory", Serial, func() {
 	const maxQueued = 4 << 20
 
@@ -113,7 +105,7 @@ var _ = Describe("The event queue's memory", Serial, func() {
 	DescribeTable("holds no more heap than its accounted bytes", func(ctx SpecContext, cols []column, rowsPerRun int) {
 		m := pgtype.NewMap()
 		rq, q := engine.NewRunQueue(ctx, maxQueued)
-		before := heapAlloc()
+		before := testfixture.HeapAlloc()
 		accounted, n := 0, 0
 		for {
 			recs := eventRecords(m, cols, n, rowsPerRun)
@@ -125,7 +117,7 @@ var _ = Describe("The event queue's memory", Serial, func() {
 			}
 			n += len(recs)
 		}
-		growth := int64(heapAlloc()) - int64(before)
+		growth := testfixture.HeapAlloc() - before
 		runtime.KeepAlive(q)
 		GinkgoWriter.Printf("%d records, %d accounted bytes, %d heap bytes\n", n, accounted, growth)
 		Expect(n).To(BeNumerically(">", 0))

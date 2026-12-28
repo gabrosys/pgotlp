@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -27,11 +26,6 @@ func at(offset int64) state.State {
 	return state.State{Logs: &serverlog.Positions{Directory: "/log", Pattern: "*.json", Files: []serverlog.Position{{
 		Name: "pg-1.json", Head: bytes.Repeat([]byte{7}, 32), HeadBytes: 1024, Offset: offset,
 	}}}}
-}
-
-// lines counts the lines of rec that contain text.
-func lines(rec *logtest.Recorder, text string) int {
-	return strings.Count(strings.Join(rec.Lines(), "\n"), text)
 }
 
 var _ = Describe("The state file", func() {
@@ -103,8 +97,8 @@ var _ = Describe("The state file", func() {
 			Expect(os.RemoveAll(path + ".tmp")).To(Succeed())
 			s.Close()
 			Expect(offset()).To(Equal(int64(6000)))
-			Expect(lines(rec, `msg="save the state file"`)).To(Equal(1))
-			Expect(lines(rec, "saving the state file again")).To(Equal(1))
+			Expect(rec.Count(`msg="save the state file"`)).To(Equal(1))
+			Expect(rec.Count("saving the state file again")).To(Equal(1))
 		})
 
 		It("doesn't write an unchanged state again", func() {
@@ -137,7 +131,7 @@ var _ = Describe("The state file", func() {
 		It("load as no state with one warning when a window is damaged", func() {
 			write(path, content(-5))
 			Expect(state.Load(ctx, path)).To(Equal(state.State{}))
-			Expect(lines(rec, "level=WARN")).To(Equal(1))
+			Expect(rec.Count("level=WARN")).To(Equal(1))
 			Expect(rec.Lines()).To(HaveLen(1))
 		})
 	})
@@ -179,7 +173,7 @@ var _ = Describe("The state file", func() {
 			start := time.Now()
 			Expect(state.Load(ctx, path)).To(Equal(state.State{}))
 			Expect(time.Since(start)).To(BeNumerically("~", 2*time.Second, time.Second))
-			Expect(lines(rec, "level=WARN")).To(Equal(1))
+			Expect(rec.Count("level=WARN")).To(Equal(1))
 		})
 
 		It("starts no second save beside one that hangs, and gives it up at Close", func() {
@@ -216,7 +210,7 @@ var _ = Describe("The state file", func() {
 		DescribeTable("survives a log handler that panics",
 			func(msg string) {
 				dir := filepath.Join(filepath.Dir(path), "missing")
-				lctx := logctx.Into(context.Background(), slog.New(brokenHandler{msg}))
+				lctx := logctx.Into(context.Background(), slog.New(logtest.PanicAt(msg, nil)))
 				s := state.NewSaver(lctx, filepath.Join(dir, "state.json"), snapshot, failed)
 				s.Wake()
 				Eventually(errs.Load).Should(Equal(int32(1)))
@@ -247,21 +241,6 @@ var _ = Describe("The state file", func() {
 		})
 	})
 })
-
-// brokenHandler is a log handler of a host that panics at the message msg.
-type brokenHandler struct{ msg string }
-
-func (brokenHandler) Enabled(context.Context, slog.Level) bool { return true }
-
-func (p brokenHandler) Handle(_ context.Context, r slog.Record) error {
-	if r.Message == p.msg {
-		panic("the log handler broke")
-	}
-	return nil
-}
-
-func (p brokenHandler) WithAttrs([]slog.Attr) slog.Handler { return p }
-func (p brokenHandler) WithGroup(string) slog.Handler      { return p }
 
 // write replaces the file at path with text.
 func write(path, text string) {

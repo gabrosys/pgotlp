@@ -12,18 +12,11 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 	"github.com/gabrosys/pgotlp/selfmetrics"
 	"github.com/gabrosys/pgotlp/settings"
+	"github.com/gabrosys/pgotlp/test/fixture"
 )
-
-// heapAlloc is the heap in use; the second GC empties the sync.Pool victim caches.
-func heapAlloc() uint64 {
-	runtime.GC()
-	runtime.GC()
-	var s runtime.MemStats
-	runtime.ReadMemStats(&s)
-	return s.HeapAlloc
-}
 
 // blockingExporter signals each Export on started and returns once release is closed.
 type blockingExporter struct {
@@ -57,7 +50,7 @@ var _ = Describe("The event queue's backing array", Serial, func() {
 			link: link{s: settings.Exporter{Protocol: settings.ProtocolHTTP, Interval: time.Hour}}, exp: exp,
 		}, nil, selfmetrics.NewStats(), time.Minute, 1)
 
-		before := heapAlloc()
+		before := fixture.HeapAlloc()
 		Expect(q.Enqueue(records(2000))).To(BeTrue())
 		drained := make(chan struct{})
 		go func() {
@@ -75,7 +68,7 @@ var _ = Describe("The event queue's backing array", Serial, func() {
 			moved = cap(q.recs) != old
 			q.mu.Unlock()
 		}
-		growth := int64(heapAlloc()) - int64(before)
+		growth := fixture.HeapAlloc() - before
 		q.mu.Lock()
 		held := q.held()
 		q.mu.Unlock()
@@ -104,19 +97,19 @@ var _ = Describe("The event queue's backing array", Serial, func() {
 			return recs
 		}
 		q := NewEventQueue(1<<20, selfmetrics.NewStats())
-		before := heapAlloc()
+		before := fixture.HeapAlloc()
 		Expect(q.Enqueue(records(10000))).To(BeTrue())
 
 		q.remove(6000)
 		Expect(q.Len()).To(Equal(4000))
 		// At most the 4000 queued slots and a quarter more, plus 64 KiB of noise.
-		growth := int64(heapAlloc()) - int64(before)
+		growth := fixture.HeapAlloc() - before
 		Expect(growth).To(BeNumerically(">", 0))
 		Expect(growth).To(BeNumerically("<=", 5000*slot+64<<10))
 
 		Expect(q.Enqueue(records(1000))).To(BeTrue())
 		Expect(q.Len()).To(Equal(5000))
-		growth = int64(heapAlloc()) - int64(before)
+		growth = fixture.HeapAlloc() - before
 		Expect(growth).To(BeNumerically(">", 0))
 		Expect(growth).To(BeNumerically("<=", 5000*slot+64<<10))
 		runtime.KeepAlive(q)
@@ -132,14 +125,14 @@ var _ = Describe("The event queue's backing array", Serial, func() {
 			return recs
 		}
 		q := NewEventQueue(10000*slot, selfmetrics.NewStats())
-		before := heapAlloc()
+		before := fixture.HeapAlloc()
 		Expect(q.Enqueue(records(8000, slot))).To(BeTrue())
 		// The array grows to 10000 slots: 9000 queued and 1000 spare.
 		Expect(q.Enqueue(records(1000, slot))).To(BeTrue())
 		q.remove(1000)
 		Expect(q.Len()).To(Equal(8000))
 		Expect(q.held()).To(Equal(10000 * slot))
-		growth := int64(heapAlloc()) - int64(before)
+		growth := fixture.HeapAlloc() - before
 		Expect(growth).To(BeNumerically(">", 0))
 		Expect(growth).To(BeNumerically("<=", q.held()+64<<10))
 
@@ -192,17 +185,7 @@ var _ = Describe("The log queue", func() {
 			GinkgoHelper()
 			var rm metricdata.ResourceMetrics
 			Expect(reader.Collect(context.Background(), &rm)).To(Succeed())
-			var out []float64
-			for _, sm := range rm.ScopeMetrics {
-				for _, m := range sm.Metrics {
-					if g, ok := m.Data.(metricdata.Gauge[float64]); ok && m.Name == name {
-						for _, p := range g.DataPoints {
-							out = append(out, p.Value)
-						}
-					}
-				}
-			}
-			return out
+			return metrictest.Values(rm, name)
 		}
 		rec := func() []EventRecord { return []EventRecord{{Size: 40000}} }
 

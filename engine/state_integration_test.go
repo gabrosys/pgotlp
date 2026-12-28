@@ -57,16 +57,10 @@ events:
 // eventIDs counts how often the event of each row is in reqs.
 func eventIDs(reqs []otlptest.Request) map[int]int {
 	ids := map[int]int{}
-	for _, req := range reqs {
-		for _, rl := range req.Logs.GetResourceLogs() {
-			for _, sl := range rl.GetScopeLogs() {
-				for _, r := range sl.GetLogRecords() {
-					for _, kv := range r.GetBody().GetKvlistValue().GetValues() {
-						if kv.GetKey() == "id" {
-							ids[int(kv.GetValue().GetIntValue())]++
-						}
-					}
-				}
+	for _, r := range otlptest.LogRecordsOf(reqs...) {
+		for _, kv := range r.GetBody().GetKvlistValue().GetValues() {
+			if kv.GetKey() == "id" {
+				ids[int(kv.GetValue().GetIntValue())]++
 			}
 		}
 	}

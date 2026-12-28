@@ -87,6 +87,16 @@ func Start(ctx context.Context, image string, opts ...testcontainers.ContainerCu
 	return p, nil
 }
 
+// StartFromEnv is Start with the image that POSTGRES_IMAGE names. It fails, starting nothing, when POSTGRES_IMAGE is
+// empty.
+func StartFromEnv(ctx context.Context, opts ...testcontainers.ContainerCustomizer) (*Postgres, error) {
+	image := os.Getenv("POSTGRES_IMAGE")
+	if image == "" {
+		return nil, errors.New("POSTGRES_IMAGE must name the PostgreSQL image (make test-integration sets it)")
+	}
+	return Start(ctx, image, opts...)
+}
+
 // LogDir creates a directory for WithJSONLog that the container's postgres user can write. It is under
 // the user's cache directory because Docker in a VM, such as Colima, shares only the home directory.
 func LogDir() (string, error) {

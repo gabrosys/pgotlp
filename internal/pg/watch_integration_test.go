@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -52,7 +50,7 @@ var _ = Describe("Pool with a watch", func() {
 		plain = plainConn(ctx)
 	}
 	logged := func(message string) int {
-		return len(slices.DeleteFunc(logs.Lines(), func(l string) bool { return !strings.Contains(l, message) }))
+		return logs.Count(message)
 	}
 	// sessions counts the sessions of the pool on the server.
 	sessions := func(ctx context.Context) (n int) {
@@ -278,7 +276,7 @@ var _ = Describe("Pool with a watch", func() {
 		DeferCleanup(func(ctx SpecContext) {
 			Expect(server.Exec(ctx, "DROP DATABASE IF EXISTS watched_later WITH (FORCE)")).To(Succeed())
 		})
-		handler := &panicHandler{}
+		handler := logtest.PanicAt("", nil)
 		pool = pg.NewPool(cfg, 3, slog.New(handler), 2*time.Second)
 		DeferCleanup(pool.Close)
 		_, release, err := pool.AcquireShared(ctx, pg.Lane{Database: "app"}, time.Second)
@@ -287,7 +285,7 @@ var _ = Describe("Pool with a watch", func() {
 		Eventually(pool.Unwatched).WithTimeout(5 * time.Second).Should(BeTrue())
 		Expect(server.Exec(ctx, "CREATE DATABASE watched_later")).To(Succeed())
 		Eventually(pool.Unwatched).WithTimeout(10 * time.Second).Should(BeFalse())
-		Eventually(handler.seen.Load).WithTimeout(time.Second).Should(BeNumerically(">=", 2), "the warning and the recovery")
+		Eventually(handler.Panics).WithTimeout(time.Second).Should(BeNumerically(">=", 2), "the warning and the recovery")
 	}, SpecTimeout(time.Minute))
 
 	Describe("failed watch", func() {
@@ -395,17 +393,6 @@ var _ = Describe("Pool with a watch", func() {
 		Expect(sessions(ctx)).To(BeZero())
 	}, SpecTimeout(time.Minute))
 })
-
-// panicHandler is a log handler that panics at every record.
-type panicHandler struct{ seen atomic.Int32 }
-
-func (*panicHandler) Enabled(context.Context, slog.Level) bool { return true }
-func (h *panicHandler) Handle(context.Context, slog.Record) error {
-	h.seen.Add(1)
-	panic("the log handler broke")
-}
-func (h *panicHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *panicHandler) WithGroup(string) slog.Handler      { return h }
 
 // passwordFile replaces the reader of the password file while it is set.
 var passwordFile atomic.Pointer[func() ([]byte, error)]

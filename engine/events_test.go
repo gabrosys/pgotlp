@@ -63,7 +63,7 @@ var _ = Describe("Event query sources", func() {
 		Expect(h.has("pgotlp_config_duplicate_queries_total", map[string]string{"source": "eventqueryset/zz"}, 0)()).To(BeTrue())
 		Expect(h.has("pgotlp_config_duplicate_queries_total", map[string]string{"source": "/mem/queries.yaml"}, 0)()).To(BeTrue())
 		Expect(h.logged(`msg="query source overrides earlier queries"`)).To(Equal(1))
-		Expect(h.loggedAll(`msg="query source overrides earlier queries"`, `source=eventqueryset/aa`, `queries=[alpha]`)).To(Equal(1))
+		Expect(h.logged(`msg="query source overrides earlier queries"`, `source=eventqueryset/aa`, `queries=[alpha]`)).To(Equal(1))
 	})
 })
 

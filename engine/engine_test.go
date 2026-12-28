@@ -32,6 +32,7 @@ import (
 	"github.com/gabrosys/pgotlp/internal/executor"
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/logtest"
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 	"github.com/gabrosys/pgotlp/internal/pg"
 	"github.com/gabrosys/pgotlp/internal/version"
 	"github.com/gabrosys/pgotlp/planner"
@@ -56,19 +57,16 @@ var _ = Describe("The meter provider", func() {
 		var rm metricdata.ResourceMetrics
 		Expect(reader.Collect(ctx, &rm)).To(Succeed())
 		queries := map[string]bool{}
-		for _, sm := range rm.ScopeMetrics {
-			for _, m := range sm.Metrics {
-				if m.Name != "pgotlp_query_runs_total" {
-					continue
-				}
-				sum, ok := m.Data.(metricdata.Sum[int64])
-				Expect(ok).To(BeTrue())
-				for _, dp := range sum.DataPoints {
-					_, overflow := dp.Attributes.Value("otel.metric.overflow")
-					Expect(overflow).To(BeFalse())
-					q, _ := dp.Attributes.Value("query")
-					queries[q.AsString()] = true
-				}
+		for _, m := range metrictest.Metrics(rm) {
+			if m.Name != "pgotlp_query_runs_total" {
+				continue
+			}
+			Expect(m.Data).To(BeAssignableToTypeOf(metricdata.Sum[int64]{}))
+			for _, p := range metrictest.Points(m) {
+				_, overflow := p.Attributes.Value("otel.metric.overflow")
+				Expect(overflow).To(BeFalse())
+				q, _ := p.Attributes.Value("query")
+				queries[q.AsString()] = true
 			}
 		}
 		Expect(queries).To(HaveLen(3000))
@@ -224,7 +222,7 @@ var _ = Describe("Options.Extra", func() {
 		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), httpFiles()) }, primary,
 			runOptions{extra: func(engine.Round) []queries.Sample { panic("extra broke") }})
 		h.advance(func() bool { return len(h.requests()) >= 3 })
-		Expect(h.loggedAll("recovered from a panic", "extra broke")).To(Equal(1))
+		Expect(h.logged("recovered from a panic", "extra broke")).To(Equal(1))
 		Expect(metricNames(h.srv)).To(ContainElement("pgotlp_config_info"))
 
 		n := h.cfg.settingsCalls()
@@ -261,7 +259,7 @@ var _ = Describe("The databases not monitored warning", func() {
 				return f, nil
 			})
 		h.advance(func() bool { return h.logged("databases not monitored") >= 1 })
-		Expect(h.loggedAll("databases not monitored", `databases="[\"bad\\xffname\"]"`)).To(Equal(1))
+		Expect(h.logged("databases not monitored", `databases="[\"bad\\xffname\"]"`)).To(Equal(1))
 	})
 })
 
@@ -305,8 +303,8 @@ var _ = Describe("Facts rounds", func() {
 		files["/mem/queries.yaml"] = "facts:\n  query: SELECT 1 AS n\n  metrics:\n    - n: {usage: GAUGE}\n"
 		h := run(func(url string) *memConfig { return newMemConfig(fastSettings(url), files) }, primary)
 		h.advanceBy(time.Second, func() bool { return len(h.roundTimes()) >= 5 })
-		Expect(h.loggedAll(`msg="query failed"`, `query=facts`)).To(Equal(1))
-		Expect(h.loggedAll(`msg="query recovered"`, `query=facts`)).To(BeZero())
+		Expect(h.logged(`msg="query failed"`, `query=facts`)).To(Equal(1))
+		Expect(h.logged(`msg="query recovered"`, `query=facts`)).To(BeZero())
 	})
 
 	It("keep earlyFactsGap after a round when runs that lose their connection ask for one", func() {
@@ -489,12 +487,8 @@ var _ = Describe("A stored result", func() {
 			GinkgoHelper()
 			rm, err := res.Collect(ctx)
 			Expect(err).NotTo(HaveOccurred())
-			for _, sm := range rm.ScopeMetrics {
-				for _, m := range sm.Metrics {
-					if g, ok := m.Data.(metricdata.Gauge[float64]); ok && m.Name == "pgotlp_series" {
-						return int64(g.DataPoints[0].Value)
-					}
-				}
+			if v := metrictest.Values(rm, "pgotlp_series"); len(v) > 0 {
+				return int64(v[0])
 			}
 			return -1
 		}
@@ -526,11 +520,7 @@ var _ = Describe("Run bookkeeping", func() {
 		mu.Lock()
 		defer mu.Unlock()
 		var panics []string
-		for _, l := range lines {
-			if strings.Contains(l, "recovered from a panic") {
-				panics = append(panics, l)
-			}
-		}
+		Expect(lines).To(ContainElement(ContainSubstring("recovered from a panic"), &panics))
 		Expect(panics).To(HaveLen(1), "the same panic of a run is logged once")
 		Expect(panics[0]).To(And(ContainSubstring("run of backends on app"), ContainSubstring(`stack=`), ContainSubstring("panic:")))
 	})
@@ -589,16 +579,8 @@ var _ = Describe("A superuser session role", func() {
 	// refusedIn checks that req has no series from the database and only the superuser check.
 	refusedIn := func(req otlptest.Request) {
 		GinkgoHelper()
-		var names []string
-		for _, rm := range req.Metrics.GetResourceMetrics() {
-			for _, sm := range rm.GetScopeMetrics() {
-				for _, m := range sm.GetMetrics() {
-					names = append(names, m.GetName())
-				}
-			}
-		}
-		for _, name := range names {
-			Expect(fromSQL(name)).To(BeFalse(), "%s exported to a superuser session", name)
+		for _, m := range otlptest.MetricsOf(req) {
+			Expect(fromSQL(m.GetName())).To(BeFalse(), "%s exported to a superuser session", m.GetName())
 		}
 		for _, p := range requestPoints(req, "pgotlp_check") {
 			Expect(p.attrs["check"]).To(Equal("superuser"))
@@ -646,16 +628,16 @@ var _ = Describe("A superuser session role", func() {
 		latest := reqs[len(reqs)-1]
 		Expect(requestPoints(latest, "up")).NotTo(BeEmpty())
 		Expect(h.logged(`msg="plan updated" jobs=0`)).To(Equal(1))
-		Expect(h.loggedAll(`msg="query failed"`, `query=facts`, `outcome=denied`,
+		Expect(h.logged(`msg="query failed"`, `query=facts`, `outcome=denied`,
 			"the session role is a superuser: monitor; no query runs until the role is not a superuser")).To(Equal(1))
-		Expect(h.loggedAll(`msg="query recovered"`, `query=facts`)).To(BeZero())
+		Expect(h.logged(`msg="query recovered"`, `query=facts`)).To(BeZero())
 
 		By("the role losing the attribute")
 		super.Store(false)
 		h.advanceBy(time.Second, h.has("up", map[string]string{"instance": "mem"}, 1))
 		h.advance(h.has("pgotlp_check", map[string]string{"check": "superuser"}, 0))
-		Expect(h.loggedAll(`msg="query recovered"`, `query=facts`)).To(Equal(1))
-		Expect(h.loggedAll(`msg="plan updated"`, `jobs=2`)).To(Equal(1))
+		Expect(h.logged(`msg="query recovered"`, `query=facts`)).To(Equal(1))
+		Expect(h.logged(`msg="plan updated"`, `jobs=2`)).To(Equal(1))
 		h.advance(func() bool {
 			_, ok := h.lastValue("pgotlp_query_runs_total", map[string]string{"query": "alpha"})
 			return ok
@@ -665,10 +647,10 @@ var _ = Describe("A superuser session role", func() {
 	It("empties the plan of a session that turns superuser and plans it again after", func() {
 		start(false)
 		h.advance(h.has("pgotlp_query_runs_total", map[string]string{"query": "alpha"}, 1))
-		Expect(h.loggedAll(`msg="plan updated"`, `jobs=2`)).To(Equal(1))
+		Expect(h.logged(`msg="plan updated"`, `jobs=2`)).To(Equal(1))
 
 		super.Store(true)
-		h.advanceBy(time.Second, func() bool { return h.loggedAll(`msg="query failed"`, `query=facts`) >= 1 })
+		h.advanceBy(time.Second, func() bool { return h.logged(`msg="query failed"`, `query=facts`) >= 1 })
 		Expect(h.logged(`msg="plan updated" jobs=0`)).To(Equal(1))
 		h.advance(func() bool {
 			reqs := h.requests()
@@ -682,7 +664,7 @@ var _ = Describe("A superuser session role", func() {
 
 		super.Store(false)
 		h.advanceBy(time.Second, h.has("up", map[string]string{"instance": "mem"}, 1))
-		h.advance(func() bool { return h.loggedAll(`msg="plan updated"`, `jobs=2`) == 2 })
+		h.advance(func() bool { return h.logged(`msg="plan updated"`, `jobs=2`) == 2 })
 	})
 
 	It("reports up 0 and keeps the superuser check when a round fails for another reason, and does not publish again on the next refusal", func() {
@@ -707,7 +689,7 @@ var _ = Describe("A superuser session role", func() {
 			return ok && up == 0
 		})
 		Expect(h.logged(`msg="plan updated" jobs=0`)).To(Equal(1))
-		Expect(h.loggedAll(`msg="query failed"`, `query=facts`)).To(Equal(1))
+		Expect(h.logged(`msg="query failed"`, `query=facts`)).To(Equal(1))
 		reqs := h.requests()
 		got, ok := valueIn(reqs[len(reqs)-1], series{"pgotlp_check", map[string]string{"check": "superuser"}})
 		Expect(ok).To(BeTrue())
@@ -929,14 +911,8 @@ func appendEntry(path, severity, message string) {
 // logBodies returns the bodies of the log records srv received, in order.
 func logBodies(srv *otlptest.Server) []string {
 	var out []string
-	for _, req := range logRequests(srv.Requests()) {
-		for _, rl := range req.Logs.GetResourceLogs() {
-			for _, sl := range rl.GetScopeLogs() {
-				for _, lr := range sl.GetLogRecords() {
-					out = append(out, lr.GetBody().GetStringValue())
-				}
-			}
-		}
+	for _, lr := range otlptest.LogRecordsOf(logRequests(srv.Requests())...) {
+		out = append(out, lr.GetBody().GetStringValue())
 	}
 	return out
 }

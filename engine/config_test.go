@@ -196,30 +196,6 @@ func (c *memConfig) readNames() []string {
 	return slices.Sorted(maps.Keys(c.reads))
 }
 
-// panicOnce is a slog.Handler that panics at its first record with message msg.
-type panicOnce struct {
-	slog.Handler
-	msg  string
-	done *atomic.Bool
-}
-
-func (p panicOnce) Handle(ctx context.Context, r slog.Record) error {
-	if r.Message == p.msg && p.done.CompareAndSwap(false, true) {
-		panic("log handler broke")
-	}
-	return p.Handler.Handle(ctx, r)
-}
-
-func (p panicOnce) WithAttrs(attrs []slog.Attr) slog.Handler {
-	p.Handler = p.Handler.WithAttrs(attrs)
-	return p
-}
-
-func (p panicOnce) WithGroup(name string) slog.Handler {
-	p.Handler = p.Handler.WithGroup(name)
-	return p
-}
-
 // panickyError is an error whose text can't be read.
 type panickyError struct{}
 
@@ -476,31 +452,8 @@ func runWith(cfg func(url string) *memConfig, facts factsFunc, o runOptions) *ha
 	return h
 }
 
-// logged counts the log lines that contain text.
-func (h *harness) logged(text string) int {
-	n := 0
-	for _, l := range h.rec.Lines() {
-		if strings.Contains(l, text) {
-			n++
-		}
-	}
-	return n
-}
-
-// loggedAll counts the log lines that contain every one of texts.
-func (h *harness) loggedAll(texts ...string) int {
-	n := 0
-	for _, l := range h.rec.Lines() {
-		all := true
-		for _, t := range texts {
-			all = all && strings.Contains(l, t)
-		}
-		if all {
-			n++
-		}
-	}
-	return n
-}
+// logged counts the log lines that contain every one of texts.
+func (h *harness) logged(texts ...string) int { return h.rec.Count(texts...) }
 
 // roundTimes returns when each facts round started.
 func (h *harness) roundTimes() []time.Time {
@@ -639,19 +592,15 @@ func numberValue(p *metricpb.NumberDataPoint) float64 {
 // requestPoints returns the data points of the metric called name in req.
 func requestPoints(req otlptest.Request, name string) []point {
 	var out []point
-	for _, rm := range req.Metrics.GetResourceMetrics() {
-		for _, sm := range rm.GetScopeMetrics() {
-			for _, m := range sm.GetMetrics() {
-				if m.GetName() != name {
-					continue
-				}
-				dps := append(m.GetGauge().GetDataPoints(), m.GetSum().GetDataPoints()...)
-				for _, dp := range dps {
-					out = append(out, point{
-						attrs: attrMap(dp.GetAttributes()), value: numberValue(dp), at: req.Received, start: dp.GetStartTimeUnixNano(),
-					})
-				}
-			}
+	for _, m := range otlptest.MetricsOf(req) {
+		if m.GetName() != name {
+			continue
+		}
+		dps := append(m.GetGauge().GetDataPoints(), m.GetSum().GetDataPoints()...)
+		for _, dp := range dps {
+			out = append(out, point{
+				attrs: attrMap(dp.GetAttributes()), value: numberValue(dp), at: req.Received, start: dp.GetStartTimeUnixNano(),
+			})
 		}
 	}
 	return out
@@ -683,14 +632,8 @@ func last(srv *otlptest.Server, name string, want map[string]string) (float64, b
 // metricNames lists the names of the metrics received, sorted.
 func metricNames(srv *otlptest.Server) []string {
 	seen := map[string]bool{}
-	for _, req := range srv.Requests() {
-		for _, rm := range req.Metrics.GetResourceMetrics() {
-			for _, sm := range rm.GetScopeMetrics() {
-				for _, m := range sm.GetMetrics() {
-					seen[m.GetName()] = true
-				}
-			}
-		}
+	for _, m := range otlptest.MetricsOf(srv.Requests()...) {
+		seen[m.GetName()] = true
 	}
 	return slices.Sorted(maps.Keys(seen))
 }
@@ -875,9 +818,9 @@ var _ = Describe("An engine on an in-memory Config", func() {
 			h.cfg.set(func() { h.cfg.notReady = reason })
 			h.reload()
 		}
-		Expect(h.loggedAll("configuration not ready, waiting", "reason one")).To(Equal(2))
-		Expect(h.loggedAll("configuration not ready, waiting", "reason two")).To(Equal(1))
-		Expect(h.loggedAll("configuration not ready, waiting", `level=INFO`)).To(Equal(3), "logged at info")
+		Expect(h.logged("configuration not ready, waiting", "reason one")).To(Equal(2))
+		Expect(h.logged("configuration not ready, waiting", "reason two")).To(Equal(1))
+		Expect(h.logged("configuration not ready, waiting", `level=INFO`)).To(Equal(3), "logged at info")
 		Expect(h.logged("invalid configuration")).To(BeZero())
 		Expect(h.logged("no configuration")).To(BeZero())
 
@@ -955,7 +898,7 @@ var _ = Describe("An engine on an in-memory Config", func() {
 		h.cfg.set(func() { h.cfg.fileErrs["/mem/queries.yaml"] = sources.ErrDenied })
 		h.reload()
 		h.advance(h.has("pgotlp_config_loads_total", map[string]string{"source": "/mem/queries.yaml", "outcome": "denied"}, 1))
-		Expect(h.loggedAll("query source denied", `source=/mem/queries.yaml`, `usingPrevious=true`)).To(Equal(1))
+		Expect(h.logged("query source denied", `source=/mem/queries.yaml`, `usingPrevious=true`)).To(Equal(1))
 		since := time.Now()
 		h.advance(func() bool { return len(points(h.srv, "pgotlp_query_interval_seconds", since)) > 0 })
 		Expect(attrValues(points(h.srv, "pgotlp_query_interval_seconds", since), "query")).To(ContainElement("alpha"))
@@ -1002,11 +945,10 @@ var _ = Describe("An engine on an in-memory Config", func() {
 	It("stops the export loop on ErrNoConfiguration after the first reload panicked once running", func() {
 		files := httpFiles()
 		files["/mem/queries.yaml"] = alphaBeta + "empty:\n  query: ''\n"
-		var panicked atomic.Bool
 		h := runWith(func(url string) *memConfig { return newMemConfig(httpSettings(url), files) }, unreachable, runOptions{
 			// The commit logs the disabled query after apply started the export loop.
 			logger: func(l *slog.Logger) *slog.Logger {
-				return slog.New(panicOnce{Handler: l.Handler(), msg: "query disabled", done: &panicked})
+				return slog.New(logtest.PanicAt("query disabled", l.Handler()).Once())
 			},
 		})
 		Eventually(func() int { return h.logged("recovered from a panic") }).Should(Equal(1))

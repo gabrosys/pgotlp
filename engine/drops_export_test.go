@@ -7,6 +7,7 @@ import (
 
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 	"github.com/gabrosys/pgotlp/internal/snapshot"
 	"github.com/gabrosys/pgotlp/queries"
 )
@@ -36,16 +37,13 @@ func DroppedSeries(ctx context.Context) (map[string]int64, error) {
 		}
 	}
 	got := map[string]int64{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if m.Name != "pgotlp_query_dropped_series_total" || !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				reason, _ := dp.Attributes.Value("reason")
-				got[reason.AsString()] += dp.Value
-			}
+	for _, m := range metrictest.Metrics(rm) {
+		if m.Name != "pgotlp_query_dropped_series_total" {
+			continue
+		}
+		for _, p := range metrictest.Points(m) {
+			reason, _ := p.Attributes.Value("reason")
+			got[reason.AsString()] += int64(p.Value)
 		}
 	}
 

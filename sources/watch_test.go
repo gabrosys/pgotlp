@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -36,15 +35,7 @@ var _ = Describe("Watch", func() {
 	setFiles := func(files ...string) { list.Store(&files) }
 	files := func() []string { return *list.Load() }
 
-	logged := func(text string) int {
-		n := 0
-		for _, l := range rec.Lines() {
-			if strings.Contains(l, text) {
-				n++
-			}
-		}
-		return n
-	}
+	logged := func(text string) int { return rec.Count(text) }
 
 	// startWith runs watch and returns once it has notified that it is watching.
 	startWith := func(watch func(ctx context.Context, notify func()) error, fs ...string) {
