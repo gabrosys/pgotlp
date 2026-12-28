@@ -26,6 +26,12 @@ func busyDatabase(ctx SpecContext, database string) *fixture {
 // runQueriesOn creates database and an engine that runs only n queries of interval on it, and returns once each has run.
 func runQueriesOn(ctx SpecContext, database string, n int, interval time.Duration) *fixture {
 	GinkgoHelper()
+	return runQueriesWith(ctx, database, n, interval, "")
+}
+
+// runQueriesWith is runQueriesOn with more lines for the postgres block of the settings.
+func runQueriesWith(ctx SpecContext, database string, n int, interval time.Duration, postgres string) *fixture {
+	GinkgoHelper()
 	Expect(server.Exec(ctx, "CREATE DATABASE "+database)).To(Succeed())
 	DeferCleanup(func(ctx SpecContext) {
 		Expect(server.Exec(ctx, "DROP DATABASE IF EXISTS "+database+" WITH (FORCE)")).To(Succeed())
@@ -35,7 +41,7 @@ func runQueriesOn(ctx SpecContext, database string, n int, interval time.Duratio
 		fmt.Fprintf(&b, "busy_%d:\n  target_databases: [%s]\n  cache_seconds: %d\n  query: SELECT %d AS value\n  metrics:\n    - value: {usage: GAUGE}\n", i, database, int(interval.Seconds()), i)
 	}
 	f := newFixture(time.Hour)
-	writeFile(f.config, f.valid)
+	writeFile(f.config, strings.Replace(f.valid, "postgres:\n", "postgres:\n"+postgres, 1))
 	writeFile(f.extra, b.String())
 	writeFile(filepath.Join(filepath.Dir(f.config), "default-queries.yaml"), "") // one of them runs on every database
 	f.run()
@@ -110,6 +116,16 @@ var _ = Describe("Run with many queries on one database", func() {
 		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
 		Eventually(engineBackends).WithArguments(ctx).WithTimeout(slack).WithPolling(100 * time.Millisecond).Should(BeZero())
 		Consistently(engineBackends).WithArguments(ctx).WithTimeout(3 * queryInterval).WithPolling(100 * time.Millisecond).Should(BeZero())
+	}, SpecTimeout(time.Minute))
+
+	It("on an engine that keeps connections use one session for 6 s, and let the server drop the database", func(ctx SpecContext) {
+		f := runQueriesWith(ctx, "kept", 1, time.Second, "  keepConnections: true\n")
+		runs, opened := count(ctx, f, "kept", 1)
+		time.Sleep(6 * time.Second)
+		laterRuns, laterOpened := count(ctx, f, "kept", 1)
+		Expect(laterRuns - runs).To(BeNumerically(">=", 3))
+		Expect(laterOpened - opened).To(BeZero())
+		Expect(server.Exec(ctx, "DROP DATABASE kept")).To(Succeed())
 	}, SpecTimeout(time.Minute))
 
 	It("shared connection lets the server end a smart shutdown", func(ctx SpecContext) {

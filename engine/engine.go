@@ -413,7 +413,9 @@ func (e *engine) watch(ctx context.Context) {
 		}
 		t := clock.NewTimer(watchRetry)
 		if failing.Set(watchKind(err)) {
-			logger.Error("watch the configuration", "error", err, "restartEvery", watchRetry)
+			safe.Call(logger, "log the failed watch of the configuration", func() {
+				logger.Error("watch the configuration", "error", err, "restartEvery", watchRetry)
+			})
 		}
 		select {
 		case <-ctx.Done():
@@ -724,7 +726,7 @@ func shutdownExporter(ctx context.Context, exp *export.Exporter) {
 // swapPool makes a pool and an executor for s the runner and closes the old pool: it hands out no more
 // connections, and the ones in use close when their runs release them.
 func (e *engine) swapPool(ctx context.Context, s settings.Settings) {
-	pool := pg.NewPool(pg.FromSettings(s, e.cfg.ReadFile), s.Postgres.MaxConnections, logctx.From(ctx), s.PlanInterval)
+	pool := pg.NewPool(pg.FromSettings(s, e.cfg.ReadFile), s.Postgres.MaxConnections, logctx.From(ctx), s.PlanInterval) //nolint:contextcheck // the pool's watch ends with Close
 	next := &runner{
 		spec:   newPoolSpec(s),
 		limits: s.Limits,

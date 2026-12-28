@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -47,14 +48,18 @@ var ErrConnect = errors.New("cannot connect")
 var ErrNoSlot = errors.New("no connection slot")
 
 // Pool hands out connections to databases of one server, with at most maxConns open in total. A release closes the
-// connection, except that AcquireShared's can keep one idle per lane for up to 100 ms.
+// connection, except that AcquireShared's can keep one idle per lane for up to 100 ms, or with Config.WatchDatabase
+// for up to 60 s. The watch is then one of the maxConns connections, and Close must end it.
 type Pool struct {
 	cfg        Config
 	maxConns   int
 	maxBackoff time.Duration
 	maxIdle    time.Duration // maxSharedIdle outside tests
+	keptAge    time.Duration // maxKeptAge outside tests
+	keptIdle   time.Duration // maxKeptIdle outside tests
 	log        *slog.Logger
-	// closing counts the idle connections that expire and Close are closing. Add only under mu.
+	stopWatch  context.CancelFunc
+	// closing counts the watch and the idle connections that are being closed. Add only under mu.
 	closing sync.WaitGroup
 
 	// mu guards every field below.
@@ -71,6 +76,12 @@ type Pool struct {
 	idle   map[Lane]session
 	failed map[string]*backoff
 	closed bool
+	// unwatched is set while the watch fails: connections close as without a WatchDatabase.
+	unwatched bool
+	// failedAt is when the watch last began to fail: a connection opened before closes after its run.
+	failedAt time.Time
+	// locked names the databases a statement such as DROP DATABASE waits for: no connection there stays open.
+	locked []string
 	// changed is closed and replaced whenever a slot becomes available.
 	changed chan struct{}
 }
@@ -104,6 +115,9 @@ func NewPool(c Config, maxConns int, log *slog.Logger, maxBackoff time.Duration)
 		maxConns:   max(1, maxConns),
 		maxBackoff: defaultMaxBackoff,
 		maxIdle:    maxSharedIdle,
+		keptAge:    maxKeptAge,
+		keptIdle:   maxKeptIdle,
+		stopWatch:  func() {},
 		failed:     make(map[string]*backoff),
 		idle:       make(map[Lane]session),
 		changed:    make(chan struct{}),
@@ -111,6 +125,12 @@ func NewPool(c Config, maxConns int, log *slog.Logger, maxBackoff time.Duration)
 	}
 	if maxBackoff > 0 {
 		p.maxBackoff = maxBackoff
+	}
+	if c.WatchDatabase != "" {
+		p.maxConns = max(1, maxConns-1) // the watch has the other one
+		var ctx context.Context
+		ctx, p.stopWatch = context.WithCancel(context.Background())
+		p.closing.Go(func() { p.watch(ctx) })
 	}
 	return p
 }
@@ -137,7 +157,8 @@ func (p *Pool) AcquireWithin(ctx context.Context, database string, maxWait time.
 // a transaction, has been open for 3s, a caller waits for a slot or the pool is closed; then, and with release(false),
 // it is closed. An idle connection holds its slot until a caller at the cap takes it. Call CloseIdle when no
 // AcquireShared follows within 100ms. A slow lane also waits, within the same maxWait, while the slow lanes use as many
-// connections as they may.
+// connections as they may. With a WatchDatabase the 100ms are 60s and the 3s are 10min, unless a statement waits for the
+// database or the watch fails.
 func (p *Pool) AcquireShared(ctx context.Context, l Lane, maxWait time.Duration) (conn *pgx.Conn, release func(keep bool), err error) {
 	s, err := p.acquire(ctx, l.Database, acquireOptions{shared: true, slow: l.Slow, backoff: true, maxWait: maxWait})
 	if err != nil {
@@ -174,9 +195,13 @@ func (p *Pool) AcquireUnlimited(ctx context.Context, l Lane, maxWait time.Durati
 	}, nil
 }
 
-// CloseIdle closes the idle connection of l, if there is one, and frees its slot.
+// CloseIdle closes the idle connection of l, if there is one, and frees its slot. It leaves a watched one open.
 func (p *Pool) CloseIdle(ctx context.Context, l Lane) {
 	p.mu.Lock()
+	if p.watchedLocked() {
+		p.mu.Unlock()
+		return
+	}
 	s, ok := p.takeIdleLocked(l)
 	p.mu.Unlock()
 	if ok {
@@ -331,16 +356,23 @@ func reset(ctx context.Context, conn *pgx.Conn) error {
 
 // keep makes s the idle connection of l and reports whether it did.
 func (p *Pool) keep(s session, l Lane) bool {
-	if s.conn.IsClosed() || s.conn.PgConn().TxStatus() != 'I' || clock.Since(s.opened) >= maxSharedAge {
+	if s.conn.IsClosed() || s.conn.PgConn().TxStatus() != 'I' {
 		return false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	maxAge, maxIdle := maxSharedAge, p.maxIdle
+	if p.watchedLocked() {
+		maxAge, maxIdle = p.keptAge, p.keptIdle
+	}
+	if clock.Since(s.opened) >= maxAge || s.opened.Before(p.failedAt) || slices.Contains(p.locked, l.Database) {
+		return false
+	}
 	if _, taken := p.idle[l]; taken || p.closed || p.waiting > 0 || l.Slow && p.slowWaiting > 0 {
 		return false
 	}
 	conn := s.conn
-	s.expiry = time.AfterFunc(p.maxIdle, func() { p.expire(conn, l) })
+	s.expiry = time.AfterFunc(maxIdle, func() { p.expire(conn, l) })
 	p.idle[l] = s
 	return true
 }
@@ -383,12 +415,7 @@ func (p *Pool) dial(ctx context.Context, database string, unlimited bool) (sessi
 	conn, superuser, err := p.connect(ctx, database, unlimited)
 	returned = true
 	if err != nil {
-		// ConnectError.Config holds the password; keep only the cause.
-		var ce *pgconn.ConnectError
-		if errors.As(err, &ce) {
-			err = ce.Unwrap()
-		}
-		err = fmt.Errorf("%w to database %s as %s: %w", ErrConnect, database, p.cfg.User, err)
+		err = p.connectError(database, err)
 	}
 
 	p.mu.Lock()
@@ -422,6 +449,15 @@ func (p *Pool) dial(ctx context.Context, database string, unlimited bool) (sessi
 		return session{}, planner.ErrSuperuser
 	}
 	return session{conn: conn, opened: clock.Now(), close: p.closer(ctx, conn, database)}, nil
+}
+
+// connectError wraps the cause of err, a failed connect, without pgx's error: its Config holds the password.
+func (p *Pool) connectError(database string, err error) error {
+	var ce *pgconn.ConnectError
+	if errors.As(err, &ce) {
+		err = ce.Unwrap()
+	}
+	return fmt.Errorf("%w to database %s as %s: %w", ErrConnect, database, p.cfg.User, err)
 }
 
 // connect opens a connection and reports whether its session role is a superuser.
@@ -482,18 +518,27 @@ func (p *Pool) release(ctx context.Context, conn *pgx.Conn, database string) {
 	p.mu.Unlock()
 }
 
-// Close makes every acquire fail with ErrPoolClosed, waiting ones included, and returns once the idle connections are closed.
+// Close makes every acquire fail with ErrPoolClosed, waiting ones included, and returns once the idle connections and the
+// watch are closed.
 // Connections in use are closed when they are released.
 func (p *Pool) Close() {
+	p.stopWatch()
 	p.mu.Lock()
 	p.closed = true
-	for l := range p.idle {
-		s, _ := p.takeIdleLocked(l)
-		p.closing.Go(func() { safe.Call(p.log, "close the idle connection to "+l.Database, s.close) })
-	}
+	p.closeIdleLocked(func(Lane) bool { return true })
 	p.notifyLocked()
 	p.mu.Unlock()
 	p.closing.Wait()
+}
+
+// closeIdleLocked starts to close the idle connections of the lanes that match.
+func (p *Pool) closeIdleLocked(match func(Lane) bool) {
+	for l := range p.idle {
+		if match(l) {
+			s, _ := p.takeIdleLocked(l)
+			p.closing.Go(func() { safe.Call(p.log, "close the idle connection to "+l.Database, s.close) })
+		}
+	}
 }
 
 func (p *Pool) notifyLocked() {

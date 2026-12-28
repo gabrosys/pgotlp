@@ -51,13 +51,14 @@ type Settings struct {
 
 // Postgres describes how to reach the instance.
 type Postgres struct {
-	Host           string `yaml:"host"` // a leading "/" means a socket directory
-	Port           uint16 `yaml:"port"`
-	User           string `yaml:"user"`
-	SSLMode        string `yaml:"sslMode"`      // libpq sslmode
-	PasswordFile   string `yaml:"passwordFile"` // read at every connect
-	Database       string `yaml:"database"`     // default target database
-	MaxConnections int    `yaml:"maxConnections"`
+	Host            string `yaml:"host"` // a leading "/" means a socket directory
+	Port            uint16 `yaml:"port"`
+	User            string `yaml:"user"`
+	SSLMode         string `yaml:"sslMode"`      // libpq sslmode
+	PasswordFile    string `yaml:"passwordFile"` // read at every connect
+	Database        string `yaml:"database"`     // default target database
+	MaxConnections  int    `yaml:"maxConnections"`
+	KeepConnections bool   `yaml:"keepConnections"` // keep the connections of the queries open between runs
 }
 
 // Group sets the collection interval of the queries it matches.
@@ -264,6 +265,9 @@ func (s Settings) validatePostgres() []error {
 	}
 	if p.MaxConnections < 1 {
 		errs = append(errs, fmt.Errorf("postgres.maxConnections: must be at least 1, got %d", p.MaxConnections))
+	}
+	if p.KeepConnections && p.MaxConnections < 3 {
+		errs = append(errs, fmt.Errorf("postgres.keepConnections: needs postgres.maxConnections of at least 3, got %d", p.MaxConnections))
 	}
 	return errs
 }

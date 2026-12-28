@@ -4,7 +4,7 @@ The settings bound the engine's memory, connections, series and time; each bound
 
 ## Bounded by design
 
-- Connections: at most `postgres.maxConnections` open at once, dials included, each idle for at most 100 ms and closed after the run in which it turns 3 s old ([engine.md](engine.md#execution)).
+- Connections: at most `postgres.maxConnections` open at once, dials included, each idle for at most 100 ms and closed after the run in which it turns 3 s old. With `postgres.keepConnections` on, the times are 60 s and 10 min, and one of the connections watches for `DROP DATABASE` ([engine.md](engine.md#execution)).
 - Series: `limits.maxSeriesPerQuery` per run and `limits.maxSeriesTotal` for the snapshot. A run over either cap is discarded, and a failed entry keeps its share of the total until it is replaced or dropped. `Extra` samples take only the room the snapshot leaves under `maxSeriesTotal`.
 - Rows: `limits.maxRowsPerQuery`; a run over it cancels its statement on the server.
 - Labels: `limits.maxLabelsPerSeries` columns and `limits.maxLabelValueLength` bytes per value.
