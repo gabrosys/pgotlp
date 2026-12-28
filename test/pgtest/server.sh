@@ -12,16 +12,18 @@ shutdown() {
   fi
   exit 0
 }
-trap shutdown TERM
+# The image stops containers with SIGINT.
+trap shutdown TERM INT
 
-initdb -D "${PGDATA:?}" -U postgres --auth-local=trust --auth-host=scram-sha-256 --pwfile=<(echo postgres) >/dev/null
+initdb --no-sync -D "${PGDATA:?}" -U postgres --auth-local=trust --auth-host=scram-sha-256 --pwfile=<(echo postgres) >/dev/null
 echo "host all all all scram-sha-256" >>"${PGDATA:?}/pg_hba.conf"
 
 while true; do
   while [ -e "${HOLD:?}" ]; do
     sleep 0.2
   done
-  postgres -D "${PGDATA:?}" -c listen_addresses='*' "$@" &
+  # Not crash-safe: no spec crashes the server, and syncing makes parallel runs slow.
+  postgres -D "${PGDATA:?}" -c listen_addresses='*' -c fsync=off -c synchronous_commit=off -c full_page_writes=off "$@" &
   pid=$!
   wait "$pid" || true
   pid=

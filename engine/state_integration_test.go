@@ -186,15 +186,16 @@ var _ = Describe("A killed engine loses no row", func() {
 			conn, err := server.PlainConn(ctx, "resume_kill")
 			Expect(err).NotTo(HaveOccurred())
 			defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
-			tick := time.NewTicker(5 * time.Millisecond)
+			// 200 rows/s, what the engine sends at most, in ticks of 10 rows: inserts of up to 50 ms keep the pace.
+			tick := time.NewTicker(50 * time.Millisecond)
 			defer tick.Stop()
-			for n := 0; ; n++ {
+			for n := 0; ; n += 10 {
 				select {
 				case <-stop:
 					written <- n
 					return
 				case <-tick.C:
-					_, err := conn.Exec(ctx, "INSERT INTO t (id) VALUES ($1)", n)
+					_, err := conn.Exec(ctx, "INSERT INTO t (id) SELECT generate_series($1::int, $1::int + 9)", n)
 					Expect(err).NotTo(HaveOccurred())
 				}
 			}
