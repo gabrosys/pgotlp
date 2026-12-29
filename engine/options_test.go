@@ -8,6 +8,7 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,9 +18,11 @@ import (
 
 	"github.com/gabrosys/pgotlp/engine"
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 	"github.com/gabrosys/pgotlp/planner"
 	"github.com/gabrosys/pgotlp/queries"
 	"github.com/gabrosys/pgotlp/settings"
+	"github.com/gabrosys/pgotlp/sources"
 	"github.com/gabrosys/pgotlp/test/otlptest"
 )
 
@@ -144,14 +147,9 @@ var _ = Describe("Options.Extra", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		var names []string
-		for _, sm := range rm.ScopeMetrics {
-			if sm.Scope.Name != export.ScopeName {
-				continue
-			}
-			for _, m := range sm.Metrics {
-				if g, ok := m.Data.(metricdata.Gauge[float64]); ok && len(g.DataPoints) > 0 {
-					names = append(names, m.Name)
-				}
+		for _, m := range metrictest.Metrics(rm, export.ScopeName) {
+			if g, ok := m.Data.(metricdata.Gauge[float64]); ok && len(g.DataPoints) > 0 {
+				names = append(names, m.Name)
 			}
 		}
 		Expect(names).To(ContainElements("q_n", "extra_gauge"))
@@ -253,5 +251,53 @@ var _ = Describe("Options.Queries", func() {
 		since := time.Now()
 		cfg.setFile("/q.yaml", gaugeQuery("alpha")+"base:\n  query: SELECT 2 AS n\n  cache_seconds: 7\n  metrics:\n    - n: {usage: GAUGE}\n")
 		Eventually(found(since, 7)).WithTimeout(10 * time.Second).Should(BeTrue())
+	})
+})
+
+// secretConfig marks the sources under secret/ as sensitive.
+type secretConfig struct{ engine.Config }
+
+func (secretConfig) Sensitive(name string) bool { return strings.HasPrefix(name, "secret/") }
+
+var _ = Describe("Definitions", func() {
+	It("quotes no value of a source the Config marks sensitive", func() {
+		q := queries.UserQuery{Query: "SELECT 1", RunOnServer: "nope!"}
+		res := sources.Result{Entries: []sources.Entry{
+			{Key: "a", Source: "secret/a", Query: q},
+			{Key: "b", Source: "/file/b", Query: q},
+		}}
+
+		defs := engine.Definitions(secretConfig{Config: engine.FileConfig("/x")}, settings.Defaults(), res, nil)
+
+		Expect(defs).To(HaveLen(2))
+		Expect(defs[0].Disabled).ToNot(ContainSubstring("nope!"))
+		Expect(defs[1].Disabled).To(ContainSubstring("nope!"))
+	})
+
+	// metricOf defines query pg_x with gauge column n under settings that set metricPrefix to prefix, if any.
+	metricOf := func(prefix string) string {
+		GinkgoHelper()
+		doc := ""
+		if prefix != "" {
+			doc = "metricPrefix: " + prefix + "\n"
+		}
+		s, err := settings.Parse([]byte(doc+"postgres: {host: db, user: monitor}\n"+
+			"exporter: {endpoint: http://collector:4318/v1/metrics}\n"), "/")
+		Expect(err).NotTo(HaveOccurred())
+		parsed, err := queries.Parse([]byte("pg_x:\n  query: SELECT 1 AS n\n  metrics:\n    - n: {usage: GAUGE}\n"))
+		Expect(err).NotTo(HaveOccurred())
+		res := sources.Result{Entries: []sources.Entry{{Key: "pg_x", Source: "/q.yaml", Query: parsed["pg_x"]}}}
+
+		defs := engine.Definitions(engine.FileConfig("/x"), s, res, nil)
+		Expect(defs).To(HaveLen(1))
+		return defs[0].Columns["n"].Metric
+	}
+
+	It("names query pg_x, column n, pg_x_n without metricPrefix", func() {
+		Expect(metricOf("")).To(Equal("pg_x_n"))
+	})
+
+	It("starts the metric name with metricPrefix", func() {
+		Expect(metricOf("myapp_")).To(Equal("myapp_pg_x_n"))
 	})
 })

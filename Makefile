@@ -28,10 +28,29 @@ ifeq ($(POSTGRES_IMAGE),)
 $(error PG_MAJOR must be 18 or 19, not "$(PG_MAJOR)")
 endif
 
+# Shards of test-integration. engine and pg run in parallel Ginkgo processes, each with a server of its own.
+INTEGRATION_SHARDS := engine pg rest
+INTEGRATION_SHARD ?=
+ifneq ($(filter-out $(INTEGRATION_SHARDS),$(INTEGRATION_SHARD)),)
+$(error INTEGRATION_SHARD must be engine, pg or rest, not "$(INTEGRATION_SHARD)")
+endif
+INTEGRATION_PROCS ?= 4
+# engine's specs mostly wait, and with 4 processes its three longest can end up on one.
+PROCS_engine := 8
+SHARD_engine := ./engine
+SHARD_pg := ./internal/pg
+SHARD_rest := ./events ./executor ./internal/executor ./internal/facts ./internal/serverlog ./test/pgtest
+# The root package holds only the Example, which is no Ginkgo suite.
+EXAMPLE_PACKAGE := .
+# suites_run selects the Ginkgo suites of packages $(1): --focus-file filters specs, not plain Test functions.
+space := $(subst ,, )
+suites_run = '^($(subst $(space),|,$(sort $(shell sed -n 's/^func \(Test[A-Za-z0-9_]*\)(t \*testing\.T).*/\1/p' $(addsuffix /*_suite_test.go,$(1))))))$$'
+
 .PHONY: help
 help: ## Show the available targets
-	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_%-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-	@printf '  %-16s %s\n' 'PG_MAJOR=18|19' 'PostgreSQL image of test-integration'
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_%-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@printf '  %-20s %s\n' 'PG_MAJOR=18|19' 'PostgreSQL image of test-integration'
+	@printf '  %-20s %s\n' 'INTEGRATION_SHARD' 'engine, pg or rest: the share of test-integration to run'
 
 .PHONY: build
 build: ## Compile every package
@@ -41,9 +60,21 @@ build: ## Compile every package
 test: ## Run unit tests with the race detector
 	$(GO) test -race -count=1 ./...
 
-.PHONY: test-integration
-test-integration: ## Run unit and integration tests with the race detector (needs Docker)
-	POSTGRES_IMAGE=$(POSTGRES_IMAGE) $(GO) test -race -count=1 -tags integration ./...
+.PHONY: test-integration test-integration-engine test-integration-pg test-integration-rest
+test-integration: $(addprefix test-integration-,$(or $(INTEGRATION_SHARD),$(INTEGRATION_SHARDS))) ## Run the integration tests with the race detector (needs Docker)
+
+test-integration-engine test-integration-pg: test-integration-%:
+	POSTGRES_IMAGE=$(POSTGRES_IMAGE) $(GO) tool ginkgo -race --procs=$(or $(PROCS_$*),$(INTEGRATION_PROCS)) --tags integration \
+		--focus-file=_integration_test.go --silence-skips $(SHARD_$*) -- -test.run=$(call suites_run,$(SHARD_$*))
+
+test-integration-rest:
+	POSTGRES_IMAGE=$(POSTGRES_IMAGE) $(GO) test -race -count=1 -tags integration -run $(call suites_run,$(SHARD_rest)) \
+		$(SHARD_rest) -ginkgo.focus-file=_integration_test.go -ginkgo.label-filter='!timing'
+	POSTGRES_IMAGE=$(POSTGRES_IMAGE) $(GO) test -race -count=1 -tags integration -run '^Example$$' $(EXAMPLE_PACKAGE)
+
+.PHONY: integration-packages
+integration-packages: ## List the packages of the integration shards, one per line
+	@printf '%s\n' $(foreach s,$(INTEGRATION_SHARDS),$(SHARD_$(s))) $(EXAMPLE_PACKAGE)
 
 .PHONY: lint
 lint: $(GOLANGCI_LINT) ## Check go.mod is tidy, run linters and the vulnerability scan
@@ -52,6 +83,8 @@ lint: $(GOLANGCI_LINT) ## Check go.mod is tidy, run linters and the vulnerabilit
 	$(GOLANGCI_LINT) run ./...
 	$(GO) run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
 	docker run --rm -v "$(CURDIR):/mnt:ro" -w /mnt $(SHELLCHECK_IMAGE) hack/*.sh
+	hack/check-shards.sh
+	hack/check-shards-test.sh
 	$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) -tags integration ./...
 
 .PHONY: generate

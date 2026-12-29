@@ -26,6 +26,8 @@ import (
 
 	collogpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	logpb "go.opentelemetry.io/proto/otlp/logs/v1"
+	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -83,6 +85,32 @@ func (r Request) Records() int {
 		}
 	}
 	return n
+}
+
+// MetricsOf returns the metrics of reqs in order; a request that holds logs has none.
+func MetricsOf(reqs ...Request) []*metricpb.Metric {
+	var out []*metricpb.Metric
+	for _, r := range reqs {
+		for _, rm := range r.Metrics.GetResourceMetrics() {
+			for _, sm := range rm.GetScopeMetrics() {
+				out = append(out, sm.GetMetrics()...)
+			}
+		}
+	}
+	return out
+}
+
+// LogRecordsOf returns the log records of reqs in order; a request that holds metrics has none.
+func LogRecordsOf(reqs ...Request) []*logpb.LogRecord {
+	var out []*logpb.LogRecord
+	for _, r := range reqs {
+		for _, rl := range r.Logs.GetResourceLogs() {
+			for _, sl := range rl.GetScopeLogs() {
+				out = append(out, sl.GetLogRecords()...)
+			}
+		}
+	}
+	return out
 }
 
 // Response is how the server answers one request.

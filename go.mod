@@ -91,3 +91,5 @@ require (
 	golang.org/x/tools v0.54.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
 )
+
+tool github.com/onsi/ginkgo/v2/ginkgo

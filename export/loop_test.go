@@ -29,6 +29,7 @@ import (
 	"github.com/gabrosys/pgotlp/internal/clock/clocktest"
 	"github.com/gabrosys/pgotlp/internal/logctx"
 	"github.com/gabrosys/pgotlp/internal/logtest"
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 	"github.com/gabrosys/pgotlp/selfmetrics"
 	"github.com/gabrosys/pgotlp/settings"
 	"github.com/gabrosys/pgotlp/test/otlptest"
@@ -215,10 +216,8 @@ func (h *loopHarness) collect() map[string]metricdata.Metrics {
 	var rm metricdata.ResourceMetrics
 	Expect(h.probe.Collect(context.Background(), &rm)).To(Succeed())
 	out := map[string]metricdata.Metrics{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			out[m.Name] = m
-		}
+	for _, m := range metrictest.Metrics(rm) {
+		out[m.Name] = m
 	}
 	return out
 }
@@ -226,28 +225,10 @@ func (h *loopHarness) collect() map[string]metricdata.Metrics {
 // value returns the counter or gauge value, or the histogram count, of the point with exactly attrs.
 func (h *loopHarness) value(name string, attrs ...attribute.KeyValue) float64 {
 	GinkgoHelper()
-	want := attribute.NewSet(attrs...)
-	switch d := h.collect()[name].Data.(type) {
-	case metricdata.Sum[int64]:
-		for _, p := range d.DataPoints {
-			if p.Attributes.Equals(&want) {
-				return float64(p.Value)
-			}
-		}
-	case metricdata.Gauge[float64]:
-		for _, p := range d.DataPoints {
-			if p.Attributes.Equals(&want) {
-				return p.Value
-			}
-		}
-	case metricdata.Histogram[float64]:
-		for _, p := range d.DataPoints {
-			if p.Attributes.Equals(&want) {
-				return float64(p.Count)
-			}
-		}
-	}
-	return 0
+	var rm metricdata.ResourceMetrics
+	Expect(h.probe.Collect(context.Background(), &rm)).To(Succeed())
+	v, _ := metrictest.Value(rm, name, attrs...)
+	return v
 }
 
 func (h *loopHarness) exports(outcome string) float64 {
@@ -287,17 +268,11 @@ func protocolAttrs(protocol string, srv *otlptest.Server, extra ...attribute.Key
 // idsOf returns the value of the "i" attribute of every delivered point.
 func idsOf(reqs []otlptest.Request) []int {
 	var ids []int
-	for _, r := range reqs {
-		for _, rm := range r.Metrics.GetResourceMetrics() {
-			for _, sm := range rm.GetScopeMetrics() {
-				for _, m := range sm.GetMetrics() {
-					for _, dp := range m.GetGauge().GetDataPoints() {
-						for _, kv := range dp.GetAttributes() {
-							if kv.GetKey() == "i" {
-								ids = append(ids, int(kv.GetValue().GetIntValue()))
-							}
-						}
-					}
+	for _, m := range otlptest.MetricsOf(reqs...) {
+		for _, dp := range m.GetGauge().GetDataPoints() {
+			for _, kv := range dp.GetAttributes() {
+				if kv.GetKey() == "i" {
+					ids = append(ids, int(kv.GetValue().GetIntValue()))
 				}
 			}
 		}
@@ -489,29 +464,25 @@ var _ = Describe("Loop", func() {
 
 		reqs := cur.Requests()
 		ports := map[string][]int64{}
-		for _, rm := range reqs[len(reqs)-1].Metrics.GetResourceMetrics() {
-			for _, sm := range rm.GetScopeMetrics() {
-				for _, m := range sm.GetMetrics() {
-					if !strings.HasPrefix(m.GetName(), "otel.sdk.exporter.") {
-						continue
-					}
-					var attrs [][]*commonpb.KeyValue
-					for _, dp := range m.GetSum().GetDataPoints() {
-						attrs = append(attrs, dp.GetAttributes())
-					}
-					for _, dp := range m.GetHistogram().GetDataPoints() {
-						attrs = append(attrs, dp.GetAttributes())
-					}
-					for _, kvs := range attrs {
-						port := int64(-1) // a point without server.port
-						for _, kv := range kvs {
-							if kv.GetKey() == "server.port" {
-								port = kv.GetValue().GetIntValue()
-							}
-						}
-						ports[m.GetName()] = append(ports[m.GetName()], port)
+		for _, m := range otlptest.MetricsOf(reqs[len(reqs)-1]) {
+			if !strings.HasPrefix(m.GetName(), "otel.sdk.exporter.") {
+				continue
+			}
+			var attrs [][]*commonpb.KeyValue
+			for _, dp := range m.GetSum().GetDataPoints() {
+				attrs = append(attrs, dp.GetAttributes())
+			}
+			for _, dp := range m.GetHistogram().GetDataPoints() {
+				attrs = append(attrs, dp.GetAttributes())
+			}
+			for _, kvs := range attrs {
+				port := int64(-1) // a point without server.port
+				for _, kv := range kvs {
+					if kv.GetKey() == "server.port" {
+						port = kv.GetValue().GetIntValue()
 					}
 				}
+				ports[m.GetName()] = append(ports[m.GetName()], port)
 			}
 		}
 		u, err := url.Parse(cur.URL)
@@ -569,15 +540,7 @@ var _ = Describe("Loop", func() {
 		h := newLoopHarness(1)
 		h.use(httpExporter(srv), 10*time.Second, 1000)
 		h.start()
-		recoveries := func() int {
-			n := 0
-			for _, l := range h.logged() {
-				if strings.Contains(l, `msg="export recovered"`) {
-					n++
-				}
-			}
-			return n
-		}
+		recoveries := func() int { return h.rec.Count(`msg="export recovered"`) }
 
 		h.stepUntil(func() bool { return h.exports("error") >= 1 })
 		h.prod.mu.Lock()
@@ -732,16 +695,12 @@ var _ = Describe("Loop", func() {
 		reqs := srv.Requests()
 		Expect(h.exports("ok")).To(Equal(1.0))
 		var values []float64
-		for _, rm := range reqs[len(reqs)-1].Metrics.GetResourceMetrics() {
-			for _, sm := range rm.GetScopeMetrics() {
-				for _, m := range sm.GetMetrics() {
-					if m.GetName() != "g" {
-						continue
-					}
-					for _, dp := range m.GetGauge().GetDataPoints() {
-						values = append(values, dp.GetAsDouble())
-					}
-				}
+		for _, m := range otlptest.MetricsOf(reqs[len(reqs)-1]) {
+			if m.GetName() != "g" {
+				continue
+			}
+			for _, dp := range m.GetGauge().GetDataPoints() {
+				values = append(values, dp.GetAsDouble())
 			}
 		}
 		Expect(values).To(Equal([]float64{21}))
@@ -818,9 +777,9 @@ var _ = Describe("Loop", func() {
 			})
 
 			It("stops splitting once the tick deadline has passed ("+protocol+")", func() {
-				// The first part is held until the tick deadline, about 1.8 s after the tick: time enough to send it,
+				// The first part is held until the tick deadline, about 0.9 s after the tick: time enough to send it,
 				// and short of the exporter's 2 s per-attempt timeout.
-				srv, h := setup(exporterSettings(protocol, ""), 2*time.Second)
+				srv, h := setup(exporterSettings(protocol, ""), time.Second)
 				srv.Respond(otlptest.Response{Block: make(chan struct{})})
 
 				h.stepUntilTick(srv, 10*time.Millisecond)

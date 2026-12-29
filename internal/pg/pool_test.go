@@ -93,6 +93,10 @@ var _ = Describe("Pool", func() {
 		_, _, err = pool.AcquireShared(ctx, pg.Lane{Database: "app"}, time.Minute)
 		Expect(err).To(MatchError(pg.ErrBackoff))
 	}, SpecTimeout(20*time.Second))
+
+	It("connects its watch anew every 10 s", func() {
+		Expect(pg.NewPool(pg.Config{}, 1, nil, 0).WatchAge()).To(Equal(10 * time.Second))
+	})
 })
 
 // silentServer accepts sessions and never answers what they send after the startup.

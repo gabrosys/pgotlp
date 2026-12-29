@@ -26,11 +26,8 @@ import (
 var server *pgtest.Postgres
 
 var _ = BeforeSuite(func(ctx SpecContext) {
-	image := os.Getenv("POSTGRES_IMAGE")
-	Expect(image).NotTo(BeEmpty(), "POSTGRES_IMAGE must name the PostgreSQL image (make test-integration sets it)")
-
 	var err error
-	server, err = pgtest.Start(ctx, image)
+	server, err = pgtest.StartFromEnv(ctx)
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(func(ctx SpecContext) {
 		Expect(server.Terminate(ctx)).To(Succeed())

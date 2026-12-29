@@ -178,15 +178,7 @@ func logAttrs(protocol string, srv *otlptest.Server, extra ...attribute.KeyValue
 
 // logRecords returns every log record of reqs in order.
 func logRecords(reqs []otlptest.Request) []*logpb.LogRecord {
-	var out []*logpb.LogRecord
-	for _, r := range reqs {
-		for _, rl := range r.Logs.GetResourceLogs() {
-			for _, sl := range rl.GetScopeLogs() {
-				out = append(out, sl.GetLogRecords()...)
-			}
-		}
-	}
-	return out
+	return otlptest.LogRecordsOf(reqs...)
 }
 
 // bodyIDs returns the "i" entry of the body of every log record of reqs.

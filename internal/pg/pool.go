@@ -78,6 +78,8 @@ type Pool struct {
 	closed bool
 	// unwatched is set while the watch fails: connections close as without a WatchDatabase.
 	unwatched bool
+	// watchAge is the age at which the watch connects anew: the watchAge constant outside tests.
+	watchAge time.Duration
 	// failedAt is when the watch last began to fail: a connection opened before closes after its run.
 	failedAt time.Time
 	// locked names the databases a statement such as DROP DATABASE waits for: no connection there stays open.
@@ -117,6 +119,7 @@ func NewPool(c Config, maxConns int, log *slog.Logger, maxBackoff time.Duration)
 		maxIdle:    maxSharedIdle,
 		keptAge:    maxKeptAge,
 		keptIdle:   maxKeptIdle,
+		watchAge:   watchAge,
 		stopWatch:  func() {},
 		failed:     make(map[string]*backoff),
 		idle:       make(map[Lane]session),

@@ -1,10 +1,21 @@
-// Package fixture opens test fixture directories as an os.Root, so a name can't reach outside its directory.
+// Package fixture opens test fixture directories as an os.Root, so a name can't reach outside its directory, and
+// measures the heap for memory specs.
 package fixture
 
 import (
 	"os"
+	"runtime"
 	"testing"
 )
+
+// HeapAlloc returns the bytes of the heap in use; the second GC empties the sync.Pool victim caches.
+func HeapAlloc() int64 {
+	runtime.GC()
+	runtime.GC()
+	var s runtime.MemStats
+	runtime.ReadMemStats(&s)
+	return int64(s.HeapAlloc) //nolint:gosec // a heap in use fits in an int64
+}
 
 // Open opens dir as an os.Root that closes when the test ends. It fails the test if dir can't be opened.
 func Open(tb testing.TB, dir string) *os.Root {

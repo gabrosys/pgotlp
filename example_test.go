@@ -22,7 +22,7 @@ import (
 func Example() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	server, err := pgtest.Start(ctx, os.Getenv("POSTGRES_IMAGE"))
+	server, err := pgtest.StartFromEnv(ctx)
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -89,18 +89,12 @@ exporter:
 func gauge(collector *otlptest.Server, name string) (float64, bool) {
 	var value float64
 	found := false
-	for _, req := range collector.Requests() {
-		for _, rm := range req.Metrics.GetResourceMetrics() {
-			for _, sm := range rm.GetScopeMetrics() {
-				for _, m := range sm.GetMetrics() {
-					if m.GetName() != name {
-						continue
-					}
-					for _, dp := range m.GetGauge().GetDataPoints() {
-						value, found = dp.GetAsDouble(), true
-					}
-				}
-			}
+	for _, m := range otlptest.MetricsOf(collector.Requests()...) {
+		if m.GetName() != name {
+			continue
+		}
+		for _, dp := range m.GetGauge().GetDataPoints() {
+			value, found = dp.GetAsDouble(), true
 		}
 	}
 	return value, found

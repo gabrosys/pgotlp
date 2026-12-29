@@ -27,8 +27,9 @@ const (
 	// MonitorPassword is the password of MonitorUser.
 	MonitorPassword = "monitor-password"
 
-	// dataDir and holdFile are under /tmp, which every user can write.
-	dataDir    = "/tmp/pgdata"
+	// volume, the image's VOLUME, is a tmpfs that every user can write, so the data never reaches the disk.
+	volume     = "/var/lib/postgresql"
+	dataDir    = volume + "/data"
 	holdFile   = "/tmp/pg-hold"
 	socketDir  = "/var/run/postgresql"
 	logDir     = "/tmp/pglog"
@@ -54,6 +55,7 @@ func Start(ctx context.Context, image string, opts ...testcontainers.ContainerCu
 		testcontainers.WithConfigModifier(func(c *container.Config) { c.User = "postgres" }), // initdb refuses root
 		testcontainers.WithCmd("bash", "-c", serverScript, "server.sh"),
 		testcontainers.WithEnv(map[string]string{"PGDATA": dataDir, "HOLD": holdFile}),
+		testcontainers.WithTmpfs(map[string]string{volume: "mode=1777"}),
 		testcontainers.WithExposedPorts("5432/tcp"),
 		testcontainers.WithWaitStrategy(wait.ForLog("database system is ready to accept connections")),
 	}, opts...)...)
@@ -83,6 +85,16 @@ func Start(ctx context.Context, image string, opts ...testcontainers.ContainerCu
 		}
 	}
 	return p, nil
+}
+
+// StartFromEnv is Start with the image that POSTGRES_IMAGE names. It fails, starting nothing, when POSTGRES_IMAGE is
+// empty.
+func StartFromEnv(ctx context.Context, opts ...testcontainers.ContainerCustomizer) (*Postgres, error) {
+	image := os.Getenv("POSTGRES_IMAGE")
+	if image == "" {
+		return nil, errors.New("POSTGRES_IMAGE must name the PostgreSQL image (make test-integration sets it)")
+	}
+	return Start(ctx, image, opts...)
 }
 
 // LogDir creates a directory for WithJSONLog that the container's postgres user can write. It is under
@@ -126,9 +138,9 @@ func WithJSONLog(dir string, settings ...string) testcontainers.CustomizeRequest
 	}
 }
 
-// Terminate removes the container, with its volumes, and wraps the error.
+// Terminate kills and removes the container, with its volumes, and wraps the error.
 func Terminate(ctx context.Context, c *testcontainers.DockerContainer) error {
-	if err := c.Terminate(ctx); err != nil {
+	if err := c.Terminate(ctx, testcontainers.StopTimeout(0)); err != nil { // a test server needs no clean shutdown
 		return fmt.Errorf("terminate container: %w", err)
 	}
 	return nil

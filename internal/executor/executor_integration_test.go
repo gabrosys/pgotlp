@@ -33,11 +33,8 @@ import (
 var server *pgtest.Postgres
 
 var _ = BeforeSuite(func(ctx SpecContext) {
-	image := os.Getenv("POSTGRES_IMAGE")
-	Expect(image).NotTo(BeEmpty(), "POSTGRES_IMAGE must name the PostgreSQL image (make test-integration sets it)")
-
 	var err error
-	server, err = pgtest.Start(ctx, image)
+	server, err = pgtest.StartFromEnv(ctx)
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(func(ctx SpecContext) {
 		Expect(server.Terminate(ctx)).To(Succeed())
@@ -276,10 +273,13 @@ var _ = Describe("Executor", func() {
 		Expect(res.ConnectionLost).To(BeFalse())
 	})
 
-	It("times out a slow query with statement_timeout", func(ctx SpecContext) {
+	It("times out a slow query with statement_timeout, and the connection is not lost", func(ctx SpecContext) {
 		res := exec.Run(ctx, jobFor("SELECT 'a' AS datname, 1 AS value FROM pg_sleep(5)"))
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeTimeout))
-		Expect(res.Err).To(HaveOccurred())
+		var pgErr *pgconn.PgError
+		Expect(errors.As(res.Err, &pgErr)).To(BeTrue(), "%v", res.Err)
+		Expect(pgErr.Code).To(Equal("57014"))
+		Expect(res.ConnectionLost).To(BeFalse())
 	})
 
 	It("times out a query that waits on a lock with lock_timeout", func(ctx SpecContext) {
@@ -413,12 +413,13 @@ var _ = Describe("Executor", func() {
 		Expect(names).To(Equal([]string{"plain", "other"}))
 	})
 
-	It("reports a column mismatch as an error", func(ctx SpecContext) {
+	It("reports a column mismatch as an error, and the connection is not lost", func(ctx SpecContext) {
 		res := exec.Run(ctx, jobFor("SELECT 'a' AS datname, 1 AS value, 2 AS extra"))
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeError))
 		Expect(res.Err).To(MatchError(queries.ErrColumnMismatch))
 		Expect(res.Err).To(MatchError(ContainSubstring("3")))
 		Expect(res.Samples).To(BeNil())
+		Expect(res.ConnectionLost).To(BeFalse())
 	})
 
 	It("recovers a panic in a run, logs its stack at the default level once and reports error", func(ctx SpecContext) {
@@ -430,6 +431,7 @@ var _ = Describe("Executor", func() {
 		res := brokenRun(logCtx, exec)
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeError))
 		Expect(res.Err).To(MatchError(ContainSubstring("panic")))
+		Expect(res.ConnectionLost).To(BeFalse())
 		Expect(rec.Lines()).To(ConsistOf(And(ContainSubstring(`stack=`), ContainSubstring("broken"))))
 
 		res = brokenRun(logCtx, exec)
@@ -586,14 +588,6 @@ var _ = Describe("Executor", func() {
 		})
 	})
 
-	It("runs the next job after a run whose backend was terminated", func(ctx SpecContext) {
-		dead := exec.Run(ctx, jobFor(selfTerminate))
-		Expect(dead.Outcome).To(Equal(selfmetrics.OutcomeError))
-
-		next := exec.Run(ctx, jobFor("SELECT 'a' AS datname, 1 AS value"))
-		Expect(next.Err).NotTo(HaveOccurred())
-	})
-
 	It("reports a database that refuses the connection as denied on every run, also during the backoff", func(ctx SpecContext) {
 		job := jobFor("SELECT 'a' AS datname, 1 AS value")
 		job.Database = "noconnect"
@@ -654,10 +648,13 @@ var _ = Describe("Result.ConnectionLost", func() {
 		exec = newExecutor(newPool(l), l)
 	})
 
-	It("is set when the backend was terminated during the run", func(ctx SpecContext) {
+	It("is set when the backend was terminated during the run, and the next job runs", func(ctx SpecContext) {
 		dead := exec.Run(ctx, jobFor(selfTerminate))
 		Expect(dead.Outcome).To(Equal(selfmetrics.OutcomeError))
 		Expect(dead.ConnectionLost).To(BeTrue())
+
+		next := exec.Run(ctx, jobFor("SELECT 'a' AS datname, 1 AS value"))
+		Expect(next.Err).NotTo(HaveOccurred())
 	})
 
 	It("is set when no connection can be made, and not during the backoff that follows", func(ctx SpecContext) {
@@ -713,26 +710,6 @@ var _ = Describe("Result.ConnectionLost", func() {
 		Expect(res.Err).To(MatchError(context.Canceled))
 		// Only a deadline is a timeout; a cancelled wait is an error that lost no connection.
 		Expect(res.Outcome).To(Equal(selfmetrics.OutcomeError))
-		Expect(res.ConnectionLost).To(BeFalse())
-	})
-
-	It("is not set for a column mismatch", func(ctx SpecContext) {
-		res := exec.Run(ctx, jobFor("SELECT 'a' AS datname, 1 AS value, 2 AS extra"))
-		Expect(res.Err).To(MatchError(queries.ErrColumnMismatch))
-		Expect(res.ConnectionLost).To(BeFalse())
-	})
-
-	It("is not set for a statement timeout", func(ctx SpecContext) {
-		res := exec.Run(ctx, jobFor("SELECT 'a' AS datname, 1 AS value FROM pg_sleep(5)"))
-		var pgErr *pgconn.PgError
-		Expect(errors.As(res.Err, &pgErr)).To(BeTrue(), "%v", res.Err)
-		Expect(pgErr.Code).To(Equal("57014"))
-		Expect(res.ConnectionLost).To(BeFalse())
-	})
-
-	It("is not set for a recovered panic", func(ctx SpecContext) {
-		res := brokenRun(ctx, exec)
-		Expect(res.Err).To(MatchError(ContainSubstring("panic")))
 		Expect(res.ConnectionLost).To(BeFalse())
 	})
 })

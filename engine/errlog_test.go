@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	. "github.com/onsi/ginkgo/v2"
@@ -119,11 +118,7 @@ var _ = DescribeTable("A query failing with a PostgreSQL error",
 		Expect(engine.RecordFromSource(logctx.Into(ctx, logger), secretConfig{Config: engine.FileConfig("/x")}, source, res)).To(Succeed())
 
 		var failed []string
-		for _, l := range lines {
-			if strings.Contains(l, `"query failed"`) {
-				failed = append(failed, l)
-			}
-		}
+		Expect(lines).To(ContainElement(ContainSubstring(`"query failed"`), &failed))
 		Expect(failed).To(HaveLen(1), "%v", lines)
 		Expect(failed[0]).To(And(ContainSubstring("42P01"), ContainSubstring(`outcome=error`)))
 		if quoted {

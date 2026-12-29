@@ -12,6 +12,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 	"github.com/gabrosys/pgotlp/selfmetrics"
 )
 
@@ -37,10 +38,8 @@ var _ = Describe("Stats", func() {
 		var rm metricdata.ResourceMetrics
 		Expect(reader.Collect(context.Background(), &rm)).To(Succeed())
 		out := map[string]metricdata.Metrics{}
-		for _, sm := range rm.ScopeMetrics {
-			for _, m := range sm.Metrics {
-				out[m.Name] = m
-			}
+		for _, m := range metrictest.Metrics(rm) {
+			out[m.Name] = m
 		}
 		return out
 	}

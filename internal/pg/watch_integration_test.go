@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -52,7 +50,7 @@ var _ = Describe("Pool with a watch", func() {
 		plain = plainConn(ctx)
 	}
 	logged := func(message string) int {
-		return len(slices.DeleteFunc(logs.Lines(), func(l string) bool { return !strings.Contains(l, message) }))
+		return logs.Count(message)
 	}
 	// sessions counts the sessions of the pool on the server.
 	sessions := func(ctx context.Context) (n int) {
@@ -278,7 +276,7 @@ var _ = Describe("Pool with a watch", func() {
 		DeferCleanup(func(ctx SpecContext) {
 			Expect(server.Exec(ctx, "DROP DATABASE IF EXISTS watched_later WITH (FORCE)")).To(Succeed())
 		})
-		handler := &panicHandler{}
+		handler := logtest.PanicAt("", nil)
 		pool = pg.NewPool(cfg, 3, slog.New(handler), 2*time.Second)
 		DeferCleanup(pool.Close)
 		_, release, err := pool.AcquireShared(ctx, pg.Lane{Database: "app"}, time.Second)
@@ -287,12 +285,12 @@ var _ = Describe("Pool with a watch", func() {
 		Eventually(pool.Unwatched).WithTimeout(5 * time.Second).Should(BeTrue())
 		Expect(server.Exec(ctx, "CREATE DATABASE watched_later")).To(Succeed())
 		Eventually(pool.Unwatched).WithTimeout(10 * time.Second).Should(BeFalse())
-		Eventually(handler.seen.Load).WithTimeout(time.Second).Should(BeNumerically(">=", 2), "the warning and the recovery")
+		Eventually(handler.Panics).WithTimeout(time.Second).Should(BeNumerically(">=", 2), "the warning and the recovery")
 	}, SpecTimeout(time.Minute))
 
 	Describe("failed watch", func() {
 		DescribeTable("closes the idle connections, warns once, and keeps connections again once the cause is gone",
-			func(ctx SpecContext, within time.Duration, breakWatch func(ctx context.Context, watch uint32) (repair func())) {
+			func(ctx SpecContext, age, within time.Duration, breakWatch func(ctx context.Context, watch uint32) (repair func())) {
 				newPool(ctx, func(c *pg.Config) {
 					read := c.ReadFile
 					if read == nil {
@@ -306,6 +304,9 @@ var _ = Describe("Pool with a watch", func() {
 					}
 				})
 				DeferCleanup(func() { passwordFile.Store(nil) })
+				if age > 0 {
+					pool.SetWatchAge(age)
+				}
 				pool.SetMaxIdle(100 * time.Millisecond)
 				run(ctx, "app")
 				repair := breakWatch(ctx, watchPID(ctx))
@@ -320,22 +321,22 @@ var _ = Describe("Pool with a watch", func() {
 				Expect(run(ctx, "app")).To(Equal(pid))
 				Expect(logged(watchFailed)).To(Equal(1))
 			},
-			Entry("after its backend was terminated", 8*time.Second, func(ctx context.Context, watch uint32) func() {
+			Entry("after its backend was terminated", time.Duration(0), 8*time.Second, func(ctx context.Context, watch uint32) func() {
 				Expect(server.Exec(ctx, fmt.Sprintf("SELECT pg_terminate_backend(%d, 5000)", watch))).To(Succeed())
 				return func() {}
 			}, SpecTimeout(time.Minute)),
-			Entry("when its backend stops answering", 8*time.Second, func(ctx context.Context, watch uint32) func() {
+			Entry("when its backend stops answering", time.Duration(0), 8*time.Second, func(ctx context.Context, watch uint32) func() {
 				signalBackend(ctx, "STOP", watch)
 				DeferCleanup(func(ctx SpecContext) { signalBackend(ctx, "CONT", watch) })
 				return func() {}
 			}, SpecTimeout(time.Minute)),
-			// The watch reads the file only when it connects anew, after 10 s.
-			Entry("when its password file can't be read", 16*time.Second, func(context.Context, uint32) func() {
+			// The watch reads the file only when it connects anew, here after 2 s.
+			Entry("when its password file can't be read", 2*time.Second, 8*time.Second, func(context.Context, uint32) func() {
 				f := func() ([]byte, error) { return nil, errors.New("no such file") }
 				passwordFile.Store(&f)
 				return func() { passwordFile.Store(nil) }
 			}, SpecTimeout(time.Minute)),
-			Entry("when reading its password file panics", 16*time.Second, func(context.Context, uint32) func() {
+			Entry("when reading its password file panics", 2*time.Second, 8*time.Second, func(context.Context, uint32) func() {
 				f := func() ([]byte, error) { panic("the reader broke") }
 				passwordFile.Store(&f)
 				return func() { passwordFile.Store(nil) }
@@ -395,17 +396,6 @@ var _ = Describe("Pool with a watch", func() {
 		Expect(sessions(ctx)).To(BeZero())
 	}, SpecTimeout(time.Minute))
 })
-
-// panicHandler is a log handler that panics at every record.
-type panicHandler struct{ seen atomic.Int32 }
-
-func (*panicHandler) Enabled(context.Context, slog.Level) bool { return true }
-func (h *panicHandler) Handle(context.Context, slog.Record) error {
-	h.seen.Add(1)
-	panic("the log handler broke")
-}
-func (h *panicHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *panicHandler) WithGroup(string) slog.Handler      { return h }
 
 // passwordFile replaces the reader of the password file while it is set.
 var passwordFile atomic.Pointer[func() ([]byte, error)]

@@ -8,6 +8,20 @@ func (p *Pool) SetKept(age, idle time.Duration) { p.keptAge, p.keptIdle = age, i
 // Kept returns how old and how long idle a watched connection can get.
 func (p *Pool) Kept() [2]time.Duration { return [2]time.Duration{p.keptAge, p.keptIdle} }
 
+// SetWatchAge replaces the 10 s after which the watch connects anew, from its next round on.
+func (p *Pool) SetWatchAge(d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.watchAge = d
+}
+
+// WatchAge returns the age at which the watch connects anew.
+func (p *Pool) WatchAge() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.watchAge
+}
+
 // Unwatched reports whether the watch fails.
 func (p *Pool) Unwatched() bool {
 	p.mu.Lock()

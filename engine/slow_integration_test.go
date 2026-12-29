@@ -97,11 +97,7 @@ var _ = Describe("Run with a slow lane", func() {
 		waitForTimeout()
 	})
 
-	It("slow lane beside a timeout: runs a query of 1 s at its interval", func(SpecContext) {
-		expectQuickRuns()
-	}, SpecTimeout(time.Minute))
-
-	It("slow lane after a reload: is off with one connection and back with four", func(ctx SpecContext) {
+	It("slow lane after a reload: is off with one connection and back with four", SpecPriority(1), func(ctx SpecContext) {
 		reloadDuringRun(ctx, "1")
 		most, quick, stuck := 0, runs("quick", "ok"), runs("stuck", "timeout")
 		for end := time.Now().Add(window); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {

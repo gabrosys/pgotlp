@@ -48,7 +48,7 @@ func eventSet(key, sql string) string {
 }
 
 var _ = Describe("Event query sources", func() {
-	It("duplicate event key", func() {
+	It("counts and logs an event query source that overrides an earlier query of the same key", func() {
 		h := runWith(func(url string) *memConfig {
 			files := httpFiles()
 			files["eventqueryset/zz"] = eventSet("alpha", "SELECT 'zz'")
@@ -63,12 +63,12 @@ var _ = Describe("Event query sources", func() {
 		Expect(h.has("pgotlp_config_duplicate_queries_total", map[string]string{"source": "eventqueryset/zz"}, 0)()).To(BeTrue())
 		Expect(h.has("pgotlp_config_duplicate_queries_total", map[string]string{"source": "/mem/queries.yaml"}, 0)()).To(BeTrue())
 		Expect(h.logged(`msg="query source overrides earlier queries"`)).To(Equal(1))
-		Expect(h.loggedAll(`msg="query source overrides earlier queries"`, `source=eventqueryset/aa`, `queries=[alpha]`)).To(Equal(1))
+		Expect(h.logged(`msg="query source overrides earlier queries"`, `source=eventqueryset/aa`, `queries=[alpha]`)).To(Equal(1))
 	})
 })
 
 var _ = Describe("Event runs", func() {
-	It("skipped event run", func(ctx SpecContext) {
+	It("counts a run that waited past its interval for a slot as skipped and keeps the window", func(ctx SpecContext) {
 		d := events.Define("ev", sources.EventQuery{
 			Query: "SELECT $1::timestamptz AS ts WHERE $2::timestamptz IS NOT NULL", TimestampColumn: "ts",
 			Interval: time.Second, Tolerance: 2 * time.Second,
@@ -112,7 +112,7 @@ var _ = Describe("Event run results", func() {
 	upper := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	started := upper.Add(time.Second)
 
-	It("false predicate", func(ctx SpecContext) {
+	It("counts a run whose predicate is false as ok, keeps the window and logs no panic", func(ctx SpecContext) {
 		lctx, lines := withLines(ctx)
 		before, after, ok, last, err := engine.RecordEvent(lctx, job, upper, false, selfmetrics.OutcomeOK, func(*events.Run) executor.Result {
 			return executor.Result{Job: job, Outcome: selfmetrics.OutcomeOK, Started: started}
@@ -144,7 +144,7 @@ var _ = Describe("Event run results", func() {
 		Expect(after.Span).To(Equal(5 * time.Second))
 	})
 
-	It("window changed in flight", func(ctx SpecContext) {
+	It("records nothing for a run whose window changed while it ran", func(ctx SpecContext) {
 		_, after, ok, last, err := engine.RecordEvent(ctx, job, upper, true, selfmetrics.OutcomeOK, func(run *events.Run) executor.Result {
 			return executor.Result{Job: job, Outcome: selfmetrics.OutcomeOK, Started: started, Event: run}
 		})
@@ -154,7 +154,7 @@ var _ = Describe("Event run results", func() {
 		Expect(after).To(Equal(events.State{}))
 	})
 
-	It("failed run log", func(ctx SpecContext) {
+	It("counts a failed run as an error, keeps the window and logs its SQLSTATE", func(ctx SpecContext) {
 		lctx, lines := withLines(ctx)
 		pgErr := &pgconn.PgError{Severity: "ERROR", Code: "42P18", Message: "could not determine data type of parameter $1"}
 		before, after, failed, _, err := engine.RecordEvent(lctx, job, upper, false, selfmetrics.OutcomeError, func(*events.Run) executor.Result {

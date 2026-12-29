@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 
 	"github.com/gabrosys/pgotlp/export"
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 )
 
 func gaugeMetric(name string, n int) metricdata.Metrics {
@@ -35,17 +36,8 @@ func gaugePoints(n int) []metricdata.DataPoint[float64] {
 
 func countPoints(rm *metricdata.ResourceMetrics) int {
 	n := 0
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			switch d := m.Data.(type) {
-			case metricdata.Gauge[float64]:
-				n += len(d.DataPoints)
-			case metricdata.Sum[float64]:
-				n += len(d.DataPoints)
-			case metricdata.Histogram[float64]:
-				n += len(d.DataPoints)
-			}
-		}
+	for _, m := range metrictest.Metrics(*rm) {
+		n += len(metrictest.Points(m))
 	}
 
 	return n

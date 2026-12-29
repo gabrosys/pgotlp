@@ -46,9 +46,10 @@ type Stats interface {
 	LogReadError()             // a failed directory listing or file read
 }
 
+// stopWait bounds the wait at shutdown for a poll stuck in a file call; a variable only so that tests can shorten it.
+var stopWait = 2 * time.Second
+
 const (
-	// stopWait bounds the wait at shutdown for a poll stuck in a file call.
-	stopWait = 2 * time.Second
 	// listChunk is the number of directory entries read at once.
 	listChunk = 256
 	// dirKey is the latch key of the directory; any other key is a file name.

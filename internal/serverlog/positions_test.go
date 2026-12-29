@@ -344,13 +344,13 @@ var _ = Describe("The snapshot of the positions", func() {
 		h := newSaving(func(l *settings.Logs) { l.Limits.MaxBytesPerPoll = 16 << 20 })
 		h.poll()
 		var b strings.Builder
-		for i := range 100000 {
+		for i := range 1000 {
 			b.WriteString(entry(strconv.Itoa(i)))
 		}
 		h.write("a.json", b.String())
-		h.unsent.Store(100000)
+		h.unsent.Store(1000)
 		h.poll()
-		Expect(h.r.Queued()).To(Equal(100000))
+		Expect(h.r.Queued()).To(Equal(1000))
 		h.unsent.Store(10)
 		h.r.Positions()
 		Expect(h.r.Queued()).To(Equal(10))

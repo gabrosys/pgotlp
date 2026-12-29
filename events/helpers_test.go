@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/gabrosys/pgotlp/events"
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 	"github.com/gabrosys/pgotlp/selfmetrics"
 )
 
@@ -65,21 +66,8 @@ func newStats() (*selfmetrics.Stats, func(name string, attrs ...attribute.KeyVal
 		GinkgoHelper()
 		var rm metricdata.ResourceMetrics
 		Expect(reader.Collect(context.Background(), &rm)).To(Succeed())
-		want := attribute.NewSet(attrs...)
-		for _, sm := range rm.ScopeMetrics {
-			for _, m := range sm.Metrics {
-				sum, ok := m.Data.(metricdata.Sum[int64])
-				if m.Name != name || !ok {
-					continue
-				}
-				for _, dp := range sum.DataPoints {
-					if dp.Attributes.Equals(&want) {
-						return dp.Value
-					}
-				}
-			}
-		}
-		return 0
+		v, _ := metrictest.Value(rm, name, attrs...)
+		return int64(v)
 	}
 	return stats, counter
 }

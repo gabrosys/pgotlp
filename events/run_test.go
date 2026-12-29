@@ -1,7 +1,6 @@
 package events_test
 
 import (
-	"runtime"
 	"strings"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/gabrosys/pgotlp/selfmetrics"
 	"github.com/gabrosys/pgotlp/settings"
 	"github.com/gabrosys/pgotlp/sources"
+	"github.com/gabrosys/pgotlp/test/fixture"
 )
 
 // window is a Windows with one planned job and the numbers it counts.
@@ -217,12 +217,6 @@ var _ = Describe("A backlog", func() {
 	})
 
 	It("holds no more memory than its hashes need", func() {
-		heapNow := func() int64 {
-			runtime.GC()
-			var m runtime.MemStats
-			runtime.ReadMemStats(&m)
-			return int64(m.HeapAlloc)
-		}
 		w := newWindow()
 		w.def.Tolerance = time.Hour
 		w.hashes = 1
@@ -237,7 +231,7 @@ var _ = Describe("A backlog", func() {
 		Expect(run.Columns(m, fields, limits)).To(Succeed())
 		ts, err := m.Encode(pgtype.TimestamptzOID, pgtype.BinaryFormatCode, start.Add(time.Second), nil)
 		Expect(err).NotTo(HaveOccurred())
-		before := heapNow()
+		before := fixture.HeapAlloc()
 		for i := range int64(50000) {
 			id, err := m.Encode(pgtype.Int8OID, pgtype.BinaryFormatCode, i, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -245,7 +239,7 @@ var _ = Describe("A backlog", func() {
 		}
 		w.finish(run, discard{})
 		run = nil
-		Expect(heapNow() - before).To(BeNumerically("<", 256<<10))
+		Expect(fixture.HeapAlloc() - before).To(BeNumerically("<", 256<<10))
 		Expect(w.state().Overlap).To(HaveLen(1))
 	})
 

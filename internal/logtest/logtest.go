@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Recorder keeps each record as one text line without the time.
@@ -33,6 +34,17 @@ func (r *Recorder) Lines() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.lines...)
+}
+
+// Count returns how many recorded lines contain every one of texts.
+func (r *Recorder) Count(texts ...string) int {
+	n := 0
+	for _, l := range r.Lines() {
+		if !slices.ContainsFunc(texts, func(t string) bool { return !strings.Contains(l, t) }) {
+			n++
+		}
+	}
+	return n
 }
 
 // Reset forgets the lines recorded.
@@ -99,4 +111,67 @@ func (h *handler) with(step func(slog.Handler) slog.Handler) *handler {
 func Func(f func(line string)) *slog.Logger {
 	r := &Recorder{}
 	return slog.New(&handler{r: r, level: slog.LevelInfo, sink: f})
+}
+
+// Panicking is a log handler that panics with "the log handler broke" at the records it is set to, and passes the
+// others to the handler it wraps.
+type Panicking struct {
+	msg   string
+	once  bool
+	next  slog.Handler
+	count *atomic.Int32 // shared with the handlers WithAttrs and WithGroup return
+}
+
+// PanicAt returns a handler that panics at each record whose message is msg, or at every record when msg is "",
+// and passes the other records to next, or drops them when next is nil.
+func PanicAt(msg string, next slog.Handler) *Panicking {
+	return &Panicking{msg: msg, next: next, count: &atomic.Int32{}}
+}
+
+// Once returns a copy of p that panics only at the first record it is set to, also across its derived handlers.
+func (p *Panicking) Once() *Panicking {
+	c := *p
+	c.once = true
+	return &c
+}
+
+// Panics returns how many times p and the handlers derived from it panicked.
+func (p *Panicking) Panics() int { return int(p.count.Load()) }
+
+// Enabled reports true, so the handler sees every record.
+func (p *Panicking) Enabled(context.Context, slog.Level) bool { return true }
+
+// Handle panics at a record p is set to and passes the others on.
+func (p *Panicking) Handle(ctx context.Context, rec slog.Record) error {
+	if p.msg == "" || rec.Message == p.msg {
+		if !p.once {
+			p.count.Add(1)
+			panic("the log handler broke")
+		}
+		if p.count.CompareAndSwap(0, 1) {
+			panic("the log handler broke")
+		}
+	}
+	if p.next == nil {
+		return nil
+	}
+	return p.next.Handle(ctx, rec) //nolint:wrapcheck // the wrapped handler's own error
+}
+
+// WithAttrs returns a copy of p whose wrapped handler has attrs.
+func (p *Panicking) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return p.derive(func(h slog.Handler) slog.Handler { return h.WithAttrs(attrs) })
+}
+
+// WithGroup returns a copy of p whose wrapped handler opens the group name.
+func (p *Panicking) WithGroup(name string) slog.Handler {
+	return p.derive(func(h slog.Handler) slog.Handler { return h.WithGroup(name) })
+}
+
+func (p *Panicking) derive(step func(slog.Handler) slog.Handler) *Panicking {
+	c := *p
+	if c.next != nil {
+		c.next = step(c.next)
+	}
+	return &c
 }

@@ -31,8 +31,8 @@ func eventTable(ctx SpecContext, database string) {
 	Expect(server.ExecIn(ctx, database, "CREATE TABLE t (id bigint, ts timestamptz DEFAULT clock_timestamp()); GRANT SELECT, INSERT ON t TO PUBLIC")).To(Succeed())
 }
 
-// eventConfig writes settings to home that send the rows of database's table to url, at most 200 a run, and returns
-// their path.
+// eventConfig writes settings to home that send the rows of database's table to url, at most 200 a run, and the
+// metrics every second, and returns their path.
 func eventConfig(home, url, database string) string {
 	GinkgoHelper()
 	writeFile(filepath.Join(home, "events.yaml"), fmt.Sprintf(`ev:
@@ -44,7 +44,7 @@ func eventConfig(home, url, database string) string {
 `, database))
 	path := filepath.Join(home, "settings.yaml")
 	writeFile(path, fmt.Sprintf(`postgres: {host: %s, port: %d, user: %s, passwordFile: %s}
-exporter: {endpoint: %[5]s/v1/metrics}
+exporter: {endpoint: %[5]s/v1/metrics, interval: 1s}
 events:
   endpoint: %[5]s/v1/logs
   exportInterval: 1s
@@ -57,16 +57,10 @@ events:
 // eventIDs counts how often the event of each row is in reqs.
 func eventIDs(reqs []otlptest.Request) map[int]int {
 	ids := map[int]int{}
-	for _, req := range reqs {
-		for _, rl := range req.Logs.GetResourceLogs() {
-			for _, sl := range rl.GetScopeLogs() {
-				for _, r := range sl.GetLogRecords() {
-					for _, kv := range r.GetBody().GetKvlistValue().GetValues() {
-						if kv.GetKey() == "id" {
-							ids[int(kv.GetValue().GetIntValue())]++
-						}
-					}
-				}
+	for _, r := range otlptest.LogRecordsOf(reqs...) {
+		for _, kv := range r.GetBody().GetKvlistValue().GetValues() {
+			if kv.GetKey() == "id" {
+				ids[int(kv.GetValue().GetIntValue())]++
 			}
 		}
 	}
@@ -101,13 +95,14 @@ var _ = Describe("Events after a restart", func() {
 		Expect(eventIDs(srv.Requests())).To(Equal(want))
 	}
 
-	It("sends the rows written in between once, and none of the overlap again", func(ctx SpecContext) {
+	It("sends the rows written in between once, and none of the overlap again", SpecPriority(1), func(ctx SpecContext) {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
 		eventTable(ctx, "resume_stop")
 		stop := start(srv, "resume_stop")
 		insert(ctx, "resume_stop", 1, 20)
 		arrived(srv, once(1, 20))
+		Eventually(exported(srv, 20)).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(BeTrue())
 		Expect(stop()).To(Succeed())
 
 		insert(ctx, "resume_stop", 21, 1020) // more than 5 runs send
@@ -139,7 +134,7 @@ var _ = Describe("Events after a restart", func() {
 })
 
 var _ = Describe("A killed engine loses no row", func() {
-	It("over 10 kills", func(ctx SpecContext) {
+	It("over 10 kills", SpecPriority(2), func(ctx SpecContext) {
 		srv := otlptest.NewHTTP(nil)
 		DeferCleanup(srv.Close)
 		eventTable(ctx, "resume_kill")
@@ -186,20 +181,22 @@ var _ = Describe("A killed engine loses no row", func() {
 			conn, err := server.PlainConn(ctx, "resume_kill")
 			Expect(err).NotTo(HaveOccurred())
 			defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
-			tick := time.NewTicker(5 * time.Millisecond)
+			// 200 rows/s, what the engine sends at most, in ticks of 10 rows: inserts of up to 50 ms keep the pace.
+			tick := time.NewTicker(50 * time.Millisecond)
 			defer tick.Stop()
-			for n := 0; ; n++ {
+			for n := 0; ; n += 10 {
 				select {
 				case <-stop:
 					written <- n
 					return
 				case <-tick.C:
-					_, err := conn.Exec(ctx, "INSERT INTO t (id) VALUES ($1)", n)
+					_, err := conn.Exec(ctx, "INSERT INTO t (id) SELECT generate_series($1::int, $1::int + 9)", n)
 					Expect(err).NotTo(HaveOccurred())
 				}
 			}
 		}()
 
+		// Kills this far apart find queued rows in a save: the engine saves on a plan change and at the end.
 		for range 10 {
 			time.Sleep(500*time.Millisecond + time.Duration(rnd.Int64N(int64(4*time.Second))))
 			Expect(cmd.Process.Kill()).To(Succeed())
@@ -210,7 +207,7 @@ var _ = Describe("A killed engine loses no row", func() {
 		close(stop)
 		var n int
 		Eventually(written).WithTimeout(10 * time.Second).Should(Receive(&n))
-		Expect(n).To(BeNumerically(">", 2000))
+		Expect(n).To(BeNumerically(">", 2000)) // 200 rows/s over at least 10 × 500 ms
 
 		Eventually(func() int { return accepted()[n-1] }).WithTimeout(60*time.Second).WithPolling(200*time.Millisecond).
 			Should(BeNumerically(">", 0), "the last row arrives")

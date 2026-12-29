@@ -86,12 +86,12 @@ func (p *Pool) watch(ctx context.Context) {
 func (w *watcher) round(ctx context.Context) error {
 	p := w.pool
 	p.mu.Lock()
-	unused := p.total == 0 && !p.unwatched
+	unused, age := p.total == 0 && !p.unwatched, p.watchAge
 	if unused {
 		p.locked = nil // no read would clear it
 	}
 	p.mu.Unlock()
-	if unused || clock.Since(w.opened) >= watchAge {
+	if unused || clock.Since(w.opened) >= age {
 		w.close(ctx)
 	}
 	if unused {

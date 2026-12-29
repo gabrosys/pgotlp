@@ -600,7 +600,7 @@ var _ = Describe("Exporter", func() {
 				endpoint += "/v1/metrics"
 			}
 			s := exporterSettings(protocol, endpoint)
-			s.Interval, s.Timeout = 2*time.Second, 800*time.Millisecond
+			s.Interval, s.Timeout = time.Second, 400*time.Millisecond // grpc redials after half an interval
 			e := newExporter(s)
 			var srv *otlptest.Server
 			if protocol == settings.ProtocolGRPC {

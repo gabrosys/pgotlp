@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
+	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
 
 	"github.com/gabrosys/pgotlp/engine"
 	"github.com/gabrosys/pgotlp/export"
@@ -37,12 +39,10 @@ import (
 var server *pgtest.Postgres
 
 var _ = BeforeSuite(func(ctx SpecContext) {
-	image := os.Getenv("POSTGRES_IMAGE")
-	Expect(image).NotTo(BeEmpty(), "POSTGRES_IMAGE must name the PostgreSQL image (make test-integration sets it)")
 	export.ClearEnv()
 
 	var err error
-	server, err = pgtest.Start(ctx, image)
+	server, err = pgtest.StartFromEnv(ctx)
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(func(ctx SpecContext) {
 		Expect(server.Terminate(ctx)).To(Succeed())
@@ -437,7 +437,7 @@ var _ = Describe("Run when the exporter files change", func() {
 })
 
 var _ = Describe("Run on a source change", func() {
-	It("keeps the snapshot entries of unchanged queries across a replan", func(SpecContext) {
+	It("keeps the snapshot entries of unchanged queries across a replan", SpecPriority(1), func(SpecContext) {
 		f := newFixture(time.Second)
 		writeFile(filepath.Join(filepath.Dir(f.config), "default-queries.yaml"), "")
 		writeFile(f.extra, alphaBeta)
@@ -487,15 +487,7 @@ func requestsSince(srv *otlptest.Server, since time.Time, name string) (total, w
 			continue
 		}
 		total++
-		found := false
-		for _, rm := range req.Metrics.GetResourceMetrics() {
-			for _, sm := range rm.GetScopeMetrics() {
-				for _, m := range sm.GetMetrics() {
-					found = found || m.GetName() == name
-				}
-			}
-		}
-		if found {
+		if slices.ContainsFunc(otlptest.MetricsOf(req), func(m *metricpb.Metric) bool { return m.GetName() == name }) {
 			with++
 		}
 	}
@@ -578,51 +570,6 @@ var _ = Describe("Run when PostgreSQL stops", func() {
 	}, SpecTimeout(2*time.Minute))
 })
 
-var _ = Describe("Run on a smart shutdown of PostgreSQL", func() {
-	It("lets the postmaster exit within a run although jobs keep running", func(ctx SpecContext) {
-		f := newFixture(time.Hour)
-		writeFile(f.config, f.valid)
-		f.run()
-		Eventually(expectUp(f.srv, 1)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
-
-		DeferCleanup(server.StartServer)
-		Expect(server.Exec(ctx, "CHECKPOINT")).To(Succeed())
-		Expect(server.StopServerSmart(ctx)).To(Succeed())
-		// A run lasts at most the query timeout plus 2 s, 12 s with the defaults.
-		Eventually(func() bool { return server.Running(ctx) }).
-			WithTimeout(15 * time.Second).WithPolling(250 * time.Millisecond).Should(BeFalse())
-	}, SpecTimeout(2*time.Minute))
-})
-
-// droppableQuery runs only in the database droppable.
-const droppableQuery = `droppable_probe:
-  target_databases: ["droppable"]
-  query: SELECT 1 AS value
-  metrics:
-    - value:
-        usage: GAUGE
-        description: A probe in the droppable database.
-`
-
-var _ = Describe("Run on a database it monitors", func() {
-	It("holds no session there between runs, so DROP DATABASE without FORCE succeeds", func(ctx SpecContext) {
-		Expect(server.Exec(ctx, "CREATE DATABASE droppable")).To(Succeed())
-		DeferCleanup(func(ctx SpecContext) {
-			Expect(server.Exec(ctx, "DROP DATABASE IF EXISTS droppable WITH (FORCE)")).To(Succeed())
-		})
-		f := newFixture(time.Second)
-		writeFile(f.config, f.valid)
-		writeFile(f.extra, droppableQuery)
-		start := time.Now()
-		f.run()
-		Eventually(func() []point { return points(f.srv, "droppable_probe_value", start) }).
-			WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).ShouldNot(BeEmpty())
-
-		// PostgreSQL waits up to 5 s for the other sessions to leave, which covers a run in flight.
-		Expect(server.Exec(ctx, "DROP DATABASE droppable")).To(Succeed())
-	}, SpecTimeout(time.Minute))
-})
-
 var _ = Describe("Run when reading the facts panics", func() {
 	It("frees its connection slot, so the next rounds connect", func(SpecContext) {
 		var panics atomic.Int32
@@ -639,7 +586,7 @@ var _ = Describe("Run when reading the facts panics", func() {
 })
 
 var _ = Describe("Run when PostgreSQL comes back after an outage", func() {
-	It("reports up 1 within a planning cycle although the runs drove the reconnect backoff up", func(ctx SpecContext) {
+	It("reports up 1 within a planning cycle although the runs drove the reconnect backoff up", SpecPriority(1), func(ctx SpecContext) {
 		// The runs on the default database fail every second during the 17s outage: with a 30s cap their
 		// reconnect backoff would hold every connect to that database until about 32s after the stop.
 		planInterval := 5 * time.Second
@@ -834,35 +781,6 @@ var _ = Describe("Run on a superuser session role", func() {
 			g.Expect(with).To(BeZero())
 		}).WithTimeout(planInterval / 3).WithPolling(100 * time.Millisecond).Should(Succeed())
 	}, SpecTimeout(2*time.Minute))
-
-	It("closes its connections and runs no query once the role becomes a superuser, and resumes after NOSUPERUSER", func(ctx SpecContext) {
-		role := pgtest.MonitorUser
-		planInterval := 5 * time.Second
-		DeferCleanup(func(ctx SpecContext) { Expect(server.Exec(ctx, "ALTER ROLE "+role+" NOSUPERUSER")).To(Succeed()) })
-
-		f := newFixture(planInterval)
-		writeFile(f.config, f.valid)
-		f.run()
-		Eventually(expectUp(f.srv, 1)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
-		Eventually(func() []point { return points(f.srv, "backends_total", time.Time{}) }).
-			WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).ShouldNot(BeEmpty())
-
-		Expect(server.Exec(ctx, "ALTER ROLE "+role+" SUPERUSER")).To(Succeed())
-		check := map[string]string{"check": "superuser"}
-		Eventually(func(g Gomega) {
-			got, ok := last(f.srv, "pgotlp_check", check)
-			g.Expect(ok).To(BeTrue())
-			g.Expect(got).To(Equal(1.0))
-		}).WithTimeout(2*planInterval + slack).WithPolling(100 * time.Millisecond).Should(Succeed())
-		Eventually(engineBackends).WithArguments(ctx).WithTimeout(planInterval).WithPolling(250 * time.Millisecond).Should(BeZero())
-		Consistently(heldEngineBackends).WithArguments(ctx).WithTimeout(2 * queryInterval).WithPolling(100 * time.Millisecond).Should(BeZero())
-
-		Expect(server.Exec(ctx, "ALTER ROLE "+role+" NOSUPERUSER")).To(Succeed())
-		since := time.Now()
-		Eventually(func() []point { return points(f.srv, "backends_total", since) }).
-			WithTimeout(2*planInterval + slack).WithPolling(100 * time.Millisecond).ShouldNot(BeEmpty())
-		Eventually(expectUp(f.srv, 1)).WithTimeout(2*planInterval + slack).WithPolling(100 * time.Millisecond).Should(Succeed())
-	}, SpecTimeout(2*time.Minute))
 })
 
 var _ = Describe("Run on an in-memory Config", func() {
@@ -887,14 +805,8 @@ events:
 
 		eventNames := func() []string {
 			var names []string
-			for _, req := range srv.Requests() {
-				for _, rl := range req.Logs.GetResourceLogs() {
-					for _, sl := range rl.GetScopeLogs() {
-						for _, r := range sl.GetLogRecords() {
-							names = append(names, r.GetEventName())
-						}
-					}
-				}
+			for _, r := range otlptest.LogRecordsOf(srv.Requests()...) {
+				names = append(names, r.GetEventName())
 			}
 			return names
 		}

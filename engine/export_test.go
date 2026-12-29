@@ -21,6 +21,7 @@ import (
 	"github.com/gabrosys/pgotlp/export"
 	"github.com/gabrosys/pgotlp/internal/clock"
 	"github.com/gabrosys/pgotlp/internal/executor"
+	"github.com/gabrosys/pgotlp/internal/metrictest"
 	"github.com/gabrosys/pgotlp/internal/producer"
 	"github.com/gabrosys/pgotlp/internal/scheduler"
 	"github.com/gabrosys/pgotlp/internal/serverlog"
@@ -106,22 +107,12 @@ func ExtraDropsAfterReplan(ctx context.Context, o Options) (int64, error) {
 	if err := e.reader.Collect(ctx, &rm); err != nil {
 		return 0, errors.Join(err, e.mp.Shutdown(ctx))
 	}
-	want := attribute.NewSet(attribute.String("query", "extra"), attribute.String("database", ""),
-		attribute.String("reason", string(queries.DropSeriesTotal)))
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if m.Name != "pgotlp_query_dropped_series_total" || !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				if dp.Attributes.Equals(&want) {
-					return dp.Value, e.mp.Shutdown(ctx)
-				}
-			}
-		}
+	v, ok := metrictest.Value(rm, "pgotlp_query_dropped_series_total", attribute.String("query", "extra"),
+		attribute.String("database", ""), attribute.String("reason", string(queries.DropSeriesTotal)))
+	if !ok {
+		return -1, e.mp.Shutdown(ctx)
 	}
-	return -1, e.mp.Shutdown(ctx)
+	return int64(v), e.mp.Shutdown(ctx)
 }
 
 // Discard is an events.Queue that takes every record and drops it.
@@ -319,22 +310,9 @@ func runs(ctx context.Context, e *engine, name string, job planner.Job, outcome 
 	if err := e.reader.Collect(ctx, &rm); err != nil {
 		return 0, err
 	}
-	want := attribute.NewSet(attribute.String("query", job.Query), attribute.String("database", job.Database),
+	v, _ := metrictest.Value(rm, name, attribute.String("query", job.Query), attribute.String("database", job.Database),
 		attribute.String("outcome", string(outcome)))
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if m.Name != name || !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				if dp.Attributes.Equals(&want) {
-					return dp.Value, nil
-				}
-			}
-		}
-	}
-	return 0, nil
+	return int64(v), nil
 }
 
 // FactsRoundOnStop runs one timed facts round whose gather stops the engine's context and fails, with
@@ -665,18 +643,9 @@ func collectedNames(ctx context.Context, e *engine) ([]string, error) {
 		return nil, fmt.Errorf("collect: %w", err)
 	}
 	var names []string
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			switch d := m.Data.(type) {
-			case metricdata.Sum[int64]:
-				if len(d.DataPoints) > 0 {
-					names = append(names, m.Name)
-				}
-			case metricdata.Gauge[float64]:
-				if len(d.DataPoints) > 0 {
-					names = append(names, m.Name)
-				}
-			}
+	for _, m := range metrictest.Metrics(rm) {
+		if len(metrictest.Points(m)) > 0 {
+			names = append(names, m.Name)
 		}
 	}
 	return names, nil
@@ -731,21 +700,8 @@ func lastValue(ctx context.Context, e *engine, name string, job planner.Job) (fl
 	if err := e.reader.Collect(ctx, &rm); err != nil {
 		return 0, fmt.Errorf("collect: %w", err)
 	}
-	want := attribute.NewSet(attribute.String("query", job.Query), attribute.String("database", job.Database))
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			g, ok := m.Data.(metricdata.Gauge[float64])
-			if m.Name != name || !ok {
-				continue
-			}
-			for _, dp := range g.DataPoints {
-				if dp.Attributes.Equals(&want) {
-					return dp.Value, nil
-				}
-			}
-		}
-	}
-	return 0, nil
+	v, _ := metrictest.Value(rm, name, attribute.String("query", job.Query), attribute.String("database", job.Database))
+	return v, nil
 }
 
 // Debounce is reloadDelay.
