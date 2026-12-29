@@ -290,7 +290,7 @@ var _ = Describe("Pool with a watch", func() {
 
 	Describe("failed watch", func() {
 		DescribeTable("closes the idle connections, warns once, and keeps connections again once the cause is gone",
-			func(ctx SpecContext, within time.Duration, breakWatch func(ctx context.Context, watch uint32) (repair func())) {
+			func(ctx SpecContext, age, within time.Duration, breakWatch func(ctx context.Context, watch uint32) (repair func())) {
 				newPool(ctx, func(c *pg.Config) {
 					read := c.ReadFile
 					if read == nil {
@@ -304,6 +304,9 @@ var _ = Describe("Pool with a watch", func() {
 					}
 				})
 				DeferCleanup(func() { passwordFile.Store(nil) })
+				if age > 0 {
+					pool.SetWatchAge(age)
+				}
 				pool.SetMaxIdle(100 * time.Millisecond)
 				run(ctx, "app")
 				repair := breakWatch(ctx, watchPID(ctx))
@@ -318,22 +321,22 @@ var _ = Describe("Pool with a watch", func() {
 				Expect(run(ctx, "app")).To(Equal(pid))
 				Expect(logged(watchFailed)).To(Equal(1))
 			},
-			Entry("after its backend was terminated", 8*time.Second, func(ctx context.Context, watch uint32) func() {
+			Entry("after its backend was terminated", time.Duration(0), 8*time.Second, func(ctx context.Context, watch uint32) func() {
 				Expect(server.Exec(ctx, fmt.Sprintf("SELECT pg_terminate_backend(%d, 5000)", watch))).To(Succeed())
 				return func() {}
 			}, SpecTimeout(time.Minute)),
-			Entry("when its backend stops answering", 8*time.Second, func(ctx context.Context, watch uint32) func() {
+			Entry("when its backend stops answering", time.Duration(0), 8*time.Second, func(ctx context.Context, watch uint32) func() {
 				signalBackend(ctx, "STOP", watch)
 				DeferCleanup(func(ctx SpecContext) { signalBackend(ctx, "CONT", watch) })
 				return func() {}
 			}, SpecTimeout(time.Minute)),
-			// The watch reads the file only when it connects anew, after 10 s.
-			Entry("when its password file can't be read", 16*time.Second, func(context.Context, uint32) func() {
+			// The watch reads the file only when it connects anew, here after 2 s.
+			Entry("when its password file can't be read", 2*time.Second, 8*time.Second, func(context.Context, uint32) func() {
 				f := func() ([]byte, error) { return nil, errors.New("no such file") }
 				passwordFile.Store(&f)
 				return func() { passwordFile.Store(nil) }
 			}, SpecTimeout(time.Minute)),
-			Entry("when reading its password file panics", 16*time.Second, func(context.Context, uint32) func() {
+			Entry("when reading its password file panics", 2*time.Second, 8*time.Second, func(context.Context, uint32) func() {
 				f := func() ([]byte, error) { panic("the reader broke") }
 				passwordFile.Store(&f)
 				return func() { passwordFile.Store(nil) }
