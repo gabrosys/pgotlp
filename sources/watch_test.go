@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -159,6 +160,121 @@ var _ = Describe("Watch", func() {
 		step()
 		write(other, "a=2")
 		expect(1)
+	})
+
+	It("notifies once for a directory listed under two names", func() {
+		link := filepath.Join(GinkgoT().TempDir(), "link")
+		Expect(os.Symlink(dir, link)).To(Succeed())
+		start(filepath.Join(link, "queries.yaml"), file)
+		expect(1)
+		step()
+		expect(1)
+
+		write(file, "a:\n  query: SELECT 2\n")
+		atLeast(2)
+	})
+
+	It("does not notify when files() adds a second name of a watched directory", func() {
+		link := filepath.Join(GinkgoT().TempDir(), "link")
+		Expect(os.Symlink(dir, link)).To(Succeed())
+		start(file)
+
+		setFiles(file, filepath.Join(link, "queries.yaml"))
+		step()
+		step()
+		expect(1)
+	})
+
+	It("keeps watching a directory whose first name is dropped", func() {
+		link := filepath.Join(GinkgoT().TempDir(), "link")
+		Expect(os.Symlink(dir, link)).To(Succeed())
+		start(filepath.Join(link, "queries.yaml"), file)
+
+		setFiles(file)
+		step()
+		before := count.Load()
+		write(file, "a:\n  query: SELECT 2\n")
+		atLeast(before + 1)
+	})
+
+	It("does not loop when files() grows at each call", func() {
+		root := GinkgoT().TempDir()
+		var calls int
+		grow := func() []string {
+			calls++
+			next := filepath.Join(root, strconv.Itoa(calls))
+			Expect(os.Mkdir(next, 0o700)).To(Succeed())
+			setFiles(append(files(), filepath.Join(next, "q.yaml"))...)
+			return files()
+		}
+		setFiles()
+		var ctx context.Context
+		ctx, cancel = context.WithCancel(context.Background())
+		go func() {
+			defer GinkgoRecover()
+			done <- sources.WatchWith(ctx, tick, signal, grow, func() { count.Add(1) })
+		}()
+		expect(2)
+	})
+
+	It("follows a directory symlink that moves", func() {
+		root := GinkgoT().TempDir()
+		v1, v2, current := filepath.Join(root, "v1"), filepath.Join(root, "v2"), filepath.Join(GinkgoT().TempDir(), "current")
+		Expect(os.Mkdir(v1, 0o700)).To(Succeed())
+		Expect(os.Mkdir(v2, 0o700)).To(Succeed())
+		Expect(os.Symlink(v1, current)).To(Succeed())
+		start(filepath.Join(current, "queries.yaml"))
+
+		Expect(os.Symlink(v2, current+".tmp")).To(Succeed())
+		Expect(os.Rename(current+".tmp", current)).To(Succeed())
+		step()
+		expect(2)
+		write(filepath.Join(v2, "queries.yaml"), "a:\n  query: SELECT 2\n")
+		atLeast(3)
+	})
+
+	DescribeTable("notifies when a directory symlink moves to a directory that is already watched",
+		func(names ...string) {
+			root := GinkgoT().TempDir()
+			current := filepath.Join(root, "current")
+			Expect(os.Mkdir(filepath.Join(root, "v1"), 0o700)).To(Succeed())
+			Expect(os.Mkdir(filepath.Join(root, "v2"), 0o700)).To(Succeed())
+			Expect(os.Symlink("v1", current)).To(Succeed())
+			var fs []string
+			for _, n := range names {
+				fs = append(fs, filepath.Join(root, n, "queries.yaml"))
+			}
+			start(fs...)
+
+			Expect(os.Symlink("v2", current+".tmp")).To(Succeed())
+			Expect(os.Rename(current+".tmp", current)).To(Succeed())
+			step()
+			before := count.Load()
+			Expect(before).To(BeNumerically(">", 1))
+			step()
+			expect(before)
+			write(filepath.Join(root, "v2", "queries.yaml"), "a:\n  query: SELECT 2\n")
+			atLeast(before + 1)
+		},
+		Entry("listed before it", "current", "v2"),
+		Entry("listed after it", "v2", "current"),
+		Entry("as the second name of another", "v1", "current", "v2"),
+	)
+
+	It("notifies after a directory symlink that was missing is back", func() {
+		link := filepath.Join(GinkgoT().TempDir(), "link")
+		Expect(os.Symlink(dir, link)).To(Succeed())
+		start(file, filepath.Join(link, "queries.yaml"))
+
+		Expect(os.Remove(link)).To(Succeed())
+		step()
+		Expect(logged("watch the configuration files")).To(Equal(1))
+		expect(1)
+
+		Expect(os.Symlink(dir, link)).To(Succeed())
+		step()
+		expect(2)
+		Expect(logged("watching the configuration files again")).To(Equal(1))
 	})
 
 	It("retries a missing directory every 5 s, logging it and its recovery once", func() {

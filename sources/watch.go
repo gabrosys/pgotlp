@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -23,11 +26,11 @@ var errEventsClosed = errors.New("the watcher's event channel closed")
 
 // Watch watches the directories of files(), not the files, because editors and atomic writers replace
 // files by rename or symlink swap. It calls notify once it is watching, then after each change in
-// those directories. It re-reads files() after each notify and at a fixed interval, adds and removes directories
-// itself and notifies once after its set grows. A failure to create the watcher or add a
-// directory, and an fsnotify error, is retried at that interval; each kind (the watcher, fsnotify errors, each
-// directory) is logged once when it starts and once when it recovers. An fsnotify error is followed by
-// a notify. It returns nil when ctx ends.
+// those directories. It re-reads files() after each change and at a fixed interval, adds and removes
+// directories itself and notifies once after its set grows or a name leads to another directory. A
+// failure to create the watcher or add a directory, and an fsnotify error, is retried at that interval;
+// each kind (the watcher, fsnotify errors, each directory) is logged once when it starts and once when
+// it recovers. An fsnotify error is followed by a notify. It returns nil when ctx ends.
 func Watch(ctx context.Context, files func() []string, notify func()) error {
 	retry := time.NewTicker(watchRetry)
 	defer retry.Stop()
@@ -41,9 +44,10 @@ type dirWatch struct {
 	files      func() []string
 	notify     func()
 
-	w        *fsnotify.Watcher   // nil until it is created, and after it is lost
-	failing  latch.Latch[string] // the failures logged and not yet recovered, by kind: kindWatcher, kindEvent or a directory
-	eventErr bool                // an fsnotify error arrived since the last retry
+	w        *fsnotify.Watcher      // nil until it is created, and after it is lost
+	watched  map[string]os.FileInfo // the directory each name led to when it was added, nil after a failure
+	failing  latch.Latch[string]    // the failures logged and not yet recovered, by kind: kindWatcher, kindEvent or a directory
+	eventErr bool                   // an fsnotify error arrived since the last retry
 }
 
 // The kinds of failure besides a directory that cannot be watched or unwatched.
@@ -57,7 +61,10 @@ func watch(
 	ctx context.Context, retry <-chan time.Time, retried func(), newWatcher func() (*fsnotify.Watcher, error),
 	files func() []string, notify func(),
 ) error {
-	d := &dirWatch{logger: logctx.From(ctx), newWatcher: newWatcher, files: files, notify: notify}
+	d := &dirWatch{
+		logger: logctx.From(ctx), newWatcher: newWatcher, files: files, notify: notify,
+		watched: map[string]os.FileInfo{},
+	}
 	defer d.close()
 
 	d.sync()
@@ -103,18 +110,17 @@ func watch(
 	}
 }
 
-// notifyAndSync notifies, then re-reads files() and notifies again for as long as the set grows.
+// notifyAndSync notifies, then re-reads files() and notifies once more if the set grew. It never repeats:
+// a set that still grows waits for the next change or retry.
 func (d *dirWatch) notifyAndSync() {
-	for {
+	d.notify()
+	if d.sync() {
 		d.notify()
-		if !d.sync() {
-			return
-		}
 	}
 }
 
 // sync makes the watcher cover the directories of files(), creating it first if needed, and reports
-// whether it added a directory.
+// whether it added a directory or a name leads to another one.
 func (d *dirWatch) sync() (grew bool) {
 	if d.w == nil {
 		w, err := d.newWatcher()
@@ -152,18 +158,45 @@ func (d *dirWatch) sync() (grew bool) {
 		d.recovered(dir)
 	}
 	for _, dir := range dirs {
-		if !have[dir] {
-			if err := d.w.Add(dir); err != nil {
-				d.fail(dir, fmt.Errorf("watch %s: %w", dir, err))
-				continue
-			}
-			grew = true
+		added, err := d.add(dir, have[dir])
+		if err != nil {
+			d.watched[dir] = nil // so that its return counts as growth
+			d.fail(dir, fmt.Errorf("watch %s: %w", dir, err))
+			continue
 		}
+		grew = grew || added
 		d.recovered(dir)
 	}
+	maps.DeleteFunc(d.watched, func(dir string, _ os.FileInfo) bool { return !want[dir] })
 	// A directory that failed and is no longer listed has nothing left to recover.
 	d.failing.Retain(func(kind string) bool { return kind == kindWatcher || kind == kindEvent || want[kind] || have[kind] })
 	return grew
+}
+
+// add makes the watcher cover the directory dir leads to. It reports whether that directory was not watched
+// before, or a known name leads to another one. listed says that fsnotify lists dir already.
+func (d *dirWatch) add(dir string, listed bool) (bool, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return false, err //nolint:wrapcheck // sync wraps it with the directory
+	}
+	before, known := d.watched[dir]
+	same := os.SameFile(before, info)
+	if listed {
+		if same {
+			return false, nil
+		}
+		// A symlink in dir was swapped: fsnotify still watches the old directory under this name.
+		if err := d.w.Remove(dir); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+			return false, err //nolint:wrapcheck // sync wraps it with the directory
+		}
+	}
+	if err := d.w.Add(dir); err != nil {
+		return false, err //nolint:wrapcheck // sync wraps it with the directory
+	}
+	d.watched[dir] = info
+	// fsnotify lists a directory under the first name it got, so a second name is added at each call without growth.
+	return known && !same || slices.Contains(d.w.WatchList(), dir), nil
 }
 
 // lost drops a watcher whose channels closed; the next retry creates another.
