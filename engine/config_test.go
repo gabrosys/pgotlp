@@ -689,6 +689,27 @@ var _ = Describe("FileConfig", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(s.Logs.Directory).To(Equal("/var/log/pg"))
 	})
+
+	It("notifies once for a relative path beside its queries file", func() {
+		dir := GinkgoT().TempDir()
+		wd, err := os.Getwd()
+		Expect(err).NotTo(HaveOccurred())
+		rel, err := filepath.Rel(wd, dir)
+		Expect(err).NotTo(HaveOccurred())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var count atomic.Int32
+		done := make(chan error, 1)
+		go func() {
+			done <- engine.FileConfig(filepath.Join(rel, "settings.yaml")).Watch(ctx,
+				func() []string { return []string{filepath.Join(dir, "queries.yaml")} }, func() { count.Add(1) })
+		}()
+		Eventually(count.Load, 5*time.Second).Should(Equal(int32(1)))
+		Consistently(count.Load, 200*time.Millisecond).Should(Equal(int32(1)))
+		cancel()
+		Eventually(done, 5*time.Second).Should(Receive(BeNil()))
+	})
 })
 
 var _ = Describe("An engine on an in-memory Config", func() {
